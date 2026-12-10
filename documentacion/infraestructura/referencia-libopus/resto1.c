@@ -40,12 +40,12 @@ int main(void) {
     const int parejas[3][2] = {{16000, 12000}, {16000, 8000}, {12000, 8000}};
     for (int p = 0; p < 3; p++) {
         int fs_in = parejas[p][0], fs_out = parejas[p][1], k = fs_in / 1000, bloque = 10 * k;
-        int longitudes[6] = {k + bloque + 1, 2 * bloque, k + 1, k + 2 * bloque + 1, 3 * k + 7, bloque};
+        int longitudes[7] = {k + bloque + 1, k + bloque + 2, 2 * bloque, k + 1, k + 2 * bloque + 1, 3 * k + 7, bloque};
         silk_resampler_state_struct s;
         silk_resampler_init(&s, fs_in, fs_out, 0);
         estado_aleatorio = 0x9E3779B97F4A7C15ULL + (unsigned long long)p;
         printf("pareja %d %d\n", fs_in, fs_out);
-        for (int l = 0; l < 6; l++) {
+        for (int l = 0; l < 7; l++) {
             static opus_int16 in[MAX_SALIDA], a[MAX_SALIDA], b[MAX_SALIDA];
             int n = longitudes[l];
             for (int i = 0; i < n; i++) in[i] = muestra();

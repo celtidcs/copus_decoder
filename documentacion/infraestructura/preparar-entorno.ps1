@@ -19,6 +19,9 @@ $CarpetaVectores = Join-Path $Raiz 'material_secundario\vectores'
 $TarVectores = Join-Path $CarpetaVectores 'opus_testvectors-rfc8251.tar.gz'
 $DirVectores = Join-Path $CarpetaVectores 'opus_newvectors'
 $NumeroDeVectores = 12
+# Número máximo de intentos y pausa en segundos para descargas frente a cortes puntuales de red.
+$ReintentosDescarga = 3
+$EsperaReintentoSeg = 2
 
 function Paso($texto) { Write-Host "`n== $texto" }
 function Falla($texto) { throw "ERROR: $texto" }
@@ -46,8 +49,20 @@ New-Item -ItemType Directory -Force $CarpetaVectores | Out-Null
 
 Paso '4. Vectores de RFC 8251'
 if (-not (Test-Path $TarVectores)) {
-    Invoke-WebRequest -Uri $UrlVectores -OutFile "$TarVectores.parcial" -UseBasicParsing
-    Move-Item "$TarVectores.parcial" $TarVectores
+    $descargado = $false
+    for ($intento = 1; $intento -le $ReintentosDescarga; $intento++) {
+        if (Test-Path "$TarVectores.parcial") { Remove-Item "$TarVectores.parcial" -Force }
+        try {
+            Invoke-WebRequest -Uri $UrlVectores -OutFile "$TarVectores.parcial" -UseBasicParsing
+            Move-Item "$TarVectores.parcial" $TarVectores
+            $descargado = $true
+            break
+        } catch {
+            Write-Warning "Fallo en la descarga (intento $intento de ${ReintentosDescarga}): $($_.Exception.Message)"
+            if ($intento -lt $ReintentosDescarga) { Start-Sleep -Seconds $EsperaReintentoSeg }
+        }
+    }
+    if (-not $descargado) { Falla "no se pudieron descargar los vectores tras $ReintentosDescarga intentos" }
 }
 $shaReal = (Get-FileHash -Algorithm SHA256 $TarVectores).Hash.ToLower()
 if ($shaReal -ne $ShaVectores) { Falla "SHA-256 inesperado de $TarVectores ($shaReal); bórralo y repite" }

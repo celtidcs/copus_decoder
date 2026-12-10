@@ -6,7 +6,7 @@ Copus_Decoder no se publica en crates.io; se usa directamente desde su repositor
 Cargo.toml de tu proyecto, fíjalo a una versión con su etiqueta:
 
     [dependencies]
-    copus_decoder = { git = "https://github.com/celtidcs/copus_decoder", tag = "v0.2.1" }
+    copus_decoder = { git = "https://github.com/celtidcs/copus_decoder", tag = "v0.3.0" }
 
 Si vienes de opus-decoder, basta con cambiar la dependencia y sustituir opus_decoder por
 copus_decoder en las rutas: la API es la misma.
@@ -32,9 +32,9 @@ Este ejemplo decodifica una lista de paquetes a 48 kHz en estéreo y junta toda 
 El búfer de salida debe caber una trama completa, es decir, max_frame_size_per_channel por el
 número de canales; si es menor, la llamada devuelve OpusError::BufferTooSmall. El valor devuelto
 cuenta muestras por canal: en estéreo, el búfer recibe el doble, entrelazado como izquierdo,
-derecho, izquierdo, derecho. Para obtener la salida en coma flotante se usa decode_float con un
-búfer de f32; ten en cuenta que, en esta versión, esa salida tiene la misma resolución que la de 16
-bits.
+derecho, izquierdo, derecho. Para obtener la salida en coma flotante se usa decode_float con un búfer de f32; devuelve la señal
+normalizada con resolución real de coma flotante, sin recorte suave (si lo necesitas sobre f32,
+puedes aplicar pcm_soft_clip).
 
 Paquetes perdidos
 
@@ -61,7 +61,7 @@ el 1 a la derecha:
     use copus_decoder::OpusMultistreamDecoder;
 
     let mut decodificador = OpusMultistreamDecoder::new(48_000, 2, 2, 0, &[0, 1])?;
-    let mut pcm = vec![0f32; copus_decoder::OpusDecoder::MAX_FRAME_SIZE_48K * 2];
+    let mut pcm = vec![0f32; decodificador.max_frame_size_per_channel() * 2];
     let muestras = decodificador.decode_float(&paquete_multiflujo, &mut pcm, false)?;
 
 Y para un 5.1 con dos flujos estéreo y dos mono, dejando en silencio el último canal:

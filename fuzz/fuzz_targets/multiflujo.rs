@@ -34,6 +34,7 @@ fuzz_target!(|datos: &[u8]| {
     let completa = OpusDecoder::MAX_FRAME_SIZE_48K * canales;
     let mut pcm = vec![0i16; completa];
     let mut pcm_f = vec![0f32; completa];
+    let mut softclip_mem = vec![0.0f32; canales];
     while let Some(llamada) = entrada.llamada() {
         let largo = if llamada.salida_corta {
             completa / DIVISOR_SALIDA_CORTA
@@ -42,6 +43,13 @@ fuzz_target!(|datos: &[u8]| {
         };
         let a = entero.decode(llamada.paquete, &mut pcm[..largo], llamada.fec);
         let b = flotante.decode_float(llamada.paquete, &mut pcm_f[..largo], llamada.fec);
-        comprobar_iguales(a, b, &pcm[..largo], &pcm_f[..largo], canales);
+        comprobar_iguales(
+            a,
+            b,
+            &pcm[..largo],
+            &pcm_f[..largo],
+            canales,
+            &mut softclip_mem,
+        );
     }
 });

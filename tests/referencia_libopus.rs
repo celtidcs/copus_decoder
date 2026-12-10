@@ -13,7 +13,7 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use common::{read_opus_demo_stream, reference_dir};
+use common::{read_opus_demo_stream, reference_dir, vectors_dir};
 use copus_decoder::{OpusDecoder, OpusMultistreamDecoder};
 
 /// Paquetes con LBRR que cuenta `opus_packet_has_lbrr` de libopus 1.6.1 en cada flujo de la
@@ -275,14 +275,13 @@ fn la_ocultacion_hibrida_es_la_de_libopus() {
 /// Topes de los vectores de RFC 8251 con paquetes solo CELT, con pérdidas, a 48 kHz en estéreo:
 /// las diferencias medidas con el decodificador actual. La ocultación periódica sigue la de libopus
 /// 1.6.1 en x86-64 con AVX2 y queda en la diferencia que estos vectores tienen sin pérdidas (1 o 2;
-/// 4 en el 08), salvo en el 08_p9: su trama buena 432 difiere hasta 6279 porque libopus aplica a
-/// la salida `i16` un recorte suave (`opus_pcm_soft_clip`) que este decodificador no tiene.
+/// 4 en el 08, incluido el 08_p9 tras incorporar el recorte suave `opus_pcm_soft_clip`).
 const TOPES_CELT_CON_PERDIDAS: [(&str, PorClase); 12] = [
     ("testvector01_p9", por_clase((1, 342), (1, 2797))),
     ("testvector01_r3", por_clase((1, 45), (1, 733))),
     ("testvector07_p9", por_clase((1, 1092), (2, 1173))),
     ("testvector07_r3", por_clase((1, 125), (1, 48))),
-    ("testvector08_p9", por_clase((6279, 527_963), (1, 1201))),
+    ("testvector08_p9", por_clase((5, 4_217), (1, 1201))),
     ("testvector08_r3", por_clase((4, 3942), (1, 807))),
     ("testvector09_p9", por_clase((1, 354), (1, 992))),
     ("testvector09_r3", por_clase((1, 257), (1, 64))),
@@ -792,16 +791,16 @@ const TOPES_VARIOS_F0: [TopeEnFormato; 30] = [
     ("varios_f0", 48_000, 2, por_clase((1, 7661), (0, 0))),
     ("varios_f0", 8_000, 1, por_clase((1, 615), (0, 0))),
     ("varios_f0", 8_000, 2, por_clase((1, 1218), (0, 0))),
-    ("varios_f0_p9", 12_000, 1, por_clase((22, 1133), (0, 0))),
-    ("varios_f0_p9", 12_000, 2, por_clase((22, 2455), (1, 1))),
-    ("varios_f0_p9", 16_000, 1, por_clase((23, 1558), (0, 0))),
-    ("varios_f0_p9", 16_000, 2, por_clase((23, 3261), (0, 0))),
-    ("varios_f0_p9", 24_000, 1, por_clase((23, 2268), (0, 0))),
-    ("varios_f0_p9", 24_000, 2, por_clase((23, 4967), (1, 22))),
-    ("varios_f0_p9", 48_000, 1, por_clase((24, 4685), (0, 0))),
-    ("varios_f0_p9", 48_000, 2, por_clase((24, 10_136), (1, 10))),
-    ("varios_f0_p9", 8_000, 1, por_clase((22, 776), (0, 0))),
-    ("varios_f0_p9", 8_000, 2, por_clase((22, 1633), (1, 7))),
+    ("varios_f0_p9", 12_000, 1, por_clase((1, 17), (0, 0))),
+    ("varios_f0_p9", 12_000, 2, por_clase((1, 34), (1, 1))),
+    ("varios_f0_p9", 16_000, 1, por_clase((1, 21), (0, 0))),
+    ("varios_f0_p9", 16_000, 2, por_clase((1, 42), (0, 0))),
+    ("varios_f0_p9", 24_000, 1, por_clase((1, 34), (0, 0))),
+    ("varios_f0_p9", 24_000, 2, por_clase((1, 79), (1, 22))),
+    ("varios_f0_p9", 48_000, 1, por_clase((1, 75), (0, 0))),
+    ("varios_f0_p9", 48_000, 2, por_clase((1, 153), (1, 10))),
+    ("varios_f0_p9", 8_000, 1, por_clase((1, 9), (0, 0))),
+    ("varios_f0_p9", 8_000, 2, por_clase((1, 23), (1, 7))),
     ("varios_f0_r3", 12_000, 1, por_clase((1, 885), (1, 1))),
     ("varios_f0_r3", 12_000, 2, por_clase((2, 1823), (1, 2))),
     ("varios_f0_r3", 16_000, 1, por_clase((1, 1241), (0, 0))),
@@ -965,12 +964,12 @@ const fn por_perdida(buenas: (i32, u64), perdidas: (i32, u64)) -> PorPerdida {
 /// anterior, quedan en 14 como mucho, y el máximo, 17, es de tramas híbridas sin cambio de modo
 /// (defectos conocidos).
 const TOPES_MULTIFLUJO: [(&str, PorPerdida); 6] = [
-    ("audio128", por_perdida((1, 29), (0, 0))),
+    ("audio128", por_perdida((1, 9), (0, 0))),
     ("voip24", por_perdida((0, 0), (0, 0))),
-    ("audio64_60ms", por_perdida((1, 16), (0, 0))),
-    ("cbr48", por_perdida((1, 6), (0, 0))),
-    ("fec", por_perdida((159, 3_192_463), (207, 649_342))),
-    ("varios", por_perdida((17, 13_783), (0, 0))),
+    ("audio64_60ms", por_perdida((1, 1), (0, 0))),
+    ("cbr48", por_perdida((1, 2), (0, 0))),
+    ("fec", por_perdida((0, 0), (0, 0))),
+    ("varios", por_perdida((14, 2_007), (0, 0))),
 ];
 /// Topología de la referencia multiflujo.
 const MULTIFLUJO_CANALES: usize = 3;
@@ -1121,5 +1120,112 @@ fn el_fec_del_multiflujo_es_el_de_cada_flujo() {
     assert!(
         recuperadas > 0,
         "el flujo no tiene pérdidas recuperables con FEC"
+    );
+}
+
+/// Topes de diferencia máxima absoluta en coma flotante (`decode_float` frente a
+/// `opus_decode_float` de libopus 1.6.1 a 48 kHz en estéreo), expresados en unidades de `f32`
+/// normalizado (`1 / 32768 ≈ 3,05e-5`). Fijados justo por encima de lo medido en cada caso.
+const TOPES_FLOAT: [(&str, bool, f32); 17] = [
+    ("testvector01", true, 1.0e-7),
+    ("testvector02", true, 0.0),
+    ("testvector03", true, 0.0),
+    ("testvector04", true, 0.0),
+    ("testvector05", true, 2.5e-5),
+    ("testvector06", true, 2.5e-5),
+    ("testvector07", true, 6.0e-6),
+    ("testvector08", true, 1.2e-4),
+    ("testvector09", true, 1.2e-5),
+    ("testvector10", true, 1.0e-7),
+    ("testvector11", true, 1.0e-7),
+    ("testvector12", true, 1.0e-5),
+    ("testvector01_p9", false, 3.0e-5),
+    ("testvector08_p9", false, 1.6e-4),
+    ("testvector10_r3", false, 3.0e-5),
+    ("empalmes", false, 0.0),
+    ("varios_f0", false, 2.5e-5),
+];
+
+/// Decodifica `flujo` con `OpusDecoder::decode_float` siguiendo la política de pérdidas y FEC de
+/// `decodificar_float.c` y devuelve `(max_abs_diff, suma_abs_diff)` frente a `salida`.
+fn diferencias_float(flujo: &Path, salida: &Path) -> (f32, f64) {
+    let name = flujo.display();
+    let packets =
+        read_opus_demo_stream(flujo).unwrap_or_else(|e| panic!("no se puede leer {name}: {e}"));
+    let referencia: Vec<f32> = fs::read(salida)
+        .unwrap_or_else(|e| panic!("no se puede leer {}: {e}", salida.display()))
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let mut dec = OpusDecoder::new(REFERENCE_RATE_HZ, REFERENCE_CHANNELS).unwrap();
+    let mut out = vec![0.0f32; dec.max_frame_size_per_channel() * REFERENCE_CHANNELS];
+    let (mut max_diff, mut suma_diff) = (0.0f32, 0.0f64);
+    let (mut pos, mut pendientes) = (0usize, 0usize);
+    let mut comparar = |out: &[f32], n: usize, pos: &mut usize| {
+        let fin = (*pos + n).min(referencia.len());
+        for (&a, &b) in out[..fin - *pos].iter().zip(&referencia[*pos..fin]) {
+            assert!(a.is_finite(), "{name}: muestra no finita {a}");
+            let d = (a - b).abs();
+            max_diff = max_diff.max(d);
+            suma_diff += f64::from(d);
+        }
+        *pos += n;
+    };
+    for packet in packets {
+        let Some(packet) = packet else {
+            pendientes += 1;
+            continue;
+        };
+        let con_lbrr = copus_decoder::packet_has_lbrr(&packet).unwrap();
+        for fr in 0..pendientes {
+            let recuperable = fr + 1 == pendientes && con_lbrr;
+            let n = if recuperable {
+                dec.decode_float(&packet, &mut out, true)
+            } else {
+                dec.decode_float(&[], &mut out, false)
+            }
+            .unwrap()
+                * REFERENCE_CHANNELS;
+            comparar(&out, n, &mut pos);
+        }
+        pendientes = 0;
+        let n = dec.decode_float(&packet, &mut out, false).unwrap() * REFERENCE_CHANNELS;
+        comparar(&out, n, &mut pos);
+    }
+    assert_eq!(
+        pos,
+        referencia.len(),
+        "{name}: {pos} muestras frente a {} de la referencia",
+        referencia.len()
+    );
+    (max_diff, suma_diff)
+}
+
+#[test]
+#[ignore = "necesita las referencias de libopus 1.6.1 (OPUS_REFERENCIA_LIBOPUS_DIR o la carpeta por defecto)"]
+fn la_salida_en_coma_flotante_no_se_aleja_de_libopus() {
+    let ref_dir = reference_dir();
+    let vec_dir = vectors_dir();
+    let mut fallos = Vec::new();
+    for (nombre, es_vector, max_tope) in TOPES_FLOAT {
+        let flujo = if es_vector {
+            vec_dir.join(format!("{nombre}.bit"))
+        } else {
+            ref_dir.join("flujos").join(format!("{nombre}.bit"))
+        };
+        let salida = ref_dir.join("salidas_float").join(format!("{nombre}.f32"));
+        let (max_diff, suma_diff) = diferencias_float(&flujo, &salida);
+        eprintln!(
+            "{nombre} (f32): max={max_diff:.9} ({:.3} LSB i16, tope {max_tope:.9}), suma={suma_diff:.6}",
+            max_diff * 32_768.0
+        );
+        if max_diff > max_tope {
+            fallos.push(format!("{nombre}: max {max_diff:.9} > {max_tope:.9}"));
+        }
+    }
+    assert!(
+        fallos.is_empty(),
+        "la salida en coma flotante se aleja de libopus:\n{}",
+        fallos.join("\n")
     );
 }

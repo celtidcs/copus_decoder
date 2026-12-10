@@ -185,6 +185,19 @@ mod tests {
         }
     }
 
+    /// Distingue el orden alterno par/impar de acumuladores de `xcorr_kernel_sse` frente a una
+    /// suma secuencial: con `[1e8, 1, -1e8, 1]`, los términos pares se cancelan en su acumulador y
+    /// los impares suman 2,0, mientras que una suma secuencial pierde el primer 1,0 y da 1,0.
+    #[test]
+    fn sse_kernel_alternates_even_and_odd_accumulators() {
+        let x = [1.0e8f32, 1.0, -1.0e8, 1.0];
+        let y = [1.0f32; 7];
+        let mut sum = [0.0f32; 4];
+        xcorr_kernel_sse(&x, &y, &mut sum, 4);
+        assert_eq!(sum, [2.0; 4]);
+        assert_eq!(naive_xcorr(&x, &y, 4, 0), 1.0);
+    }
+
     #[test]
     fn sse_inner_product_is_the_dot_product() {
         let (x, y) = (signal(31, 2), signal(31, 5));

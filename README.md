@@ -7,24 +7,6 @@ versión, seguido de una auditoría de código que no cambiaba la salida; desde 
 además un decodificador que se ha ido acercando, medida a medida, a libopus, la implementación de
 referencia de Opus.
 
-Sobre Celtilander
-
-Soy un usuario novel en el mundo de la programación y la IA. He «ayudado a crear» esta app y espero
-que a alguien le pueda servir para algo... sin más.
-
-Lo que no funciona no lo escondo: está escrito en los defectos conocidos
-(https://github.com/celtidcs/copus_decoder/blob/main/documentacion/defectos-conocidos.md). Si
-encuentras algo que no esté ahí, cuéntamelo.
-
-Para realizar esta app he montado un sistema colaborativo y de consenso entre ChatGPT Codex, Claude
-Code y Gemini Antigravity. Yo puse la idea y dirigía el proyecto, mientras que ellos diseñaban,
-repartían y verificaban el trabajo. Ningún código fue revisado por el agente que lo había escrito,
-y una vez terminado todo debía ser aprobado por unanimidad. Hasta que no se conseguía el consenso,
-no se daba una tarea por concluida. Cuando por algún motivo no se llegaba a un consenso, era yo
-quien tomaba la decisión final, así que los fallos que pueda haber serán más míos que de ellos.
-
-Saludos a todo el mundo.
-
 Por qué existe esta copia
 
 La versión 0.1.1 publicada en crates.io conserva instrumentación de depuración olvidada: 29
@@ -68,39 +50,30 @@ puro, con el uso de código inseguro prohibido en todo el crate, sin FFI ni depe
 única dependencia es thiserror.
 
 No codifica, no lee contenedores como Ogg o WebM y no usa instrucciones SIMD. La salida en coma
-flotante, decode_float, es por ahora la salida de 16 bits dividida entre 32 768, sin más
-resolución; darle la de libopus es el primer hito de la versión 0.3.0.
+flotante, decode_float, trabaja íntegramente en coma flotante con la resolución de libopus, sin
+recorte suave; decode aplica el recorte suave de libopus (también disponible como pcm_soft_clip) y
+convierte a 16 bits una sola vez al final.
 
-Sin pérdidas y a 48 kHz en estéreo, la salida de los doce vectores oficiales difiere de sus
-salidas de referencia como mucho en una unidad de 16 bits, salvo cuatro en el vector 08, algo que
-no se oye. Lo que todavía no coincide con libopus, con sus cifras, está en los defectos
-conocidos.
+Sin pérdidas y a 48 kHz en estéreo, la salida de los doce vectores oficiales difiere de sus salidas
+de referencia como mucho en una unidad de 16 bits, salvo cuatro en el vector 08, algo que no se oye;
+en coma flotante, los vectores 01, 10 y 11 quedan a menos de 10⁻⁷ de opus_decode_float de libopus
+1.6.1. Lo que todavía no coincide con libopus, con sus cifras, está en los defectos conocidos.
 
-Lo que viene en la versión 0.3.0
+Novedades de la versión 0.3.0
 
-La versión siguiente tiene seis hitos, en este orden. El primero es una salida en coma flotante
-real: llevar a coma flotante todo el camino interno del decodificador, de la síntesis de CELT a los
-fundidos entre modos y la suma de las capas de las tramas híbridas, para que decode_float tenga la
-resolución de la de libopus y decode convierta a 16 bits una sola vez, al final. El segundo, que
-depende del primero, es el recorte suave de libopus, que evita la distorsión de saturar en seco
-cuando la señal pasa de la escala completa. El tercero es averiguar por qué dos ocultaciones de
-pérdidas fuera de 48 kHz siguen lejos de libopus, con diferencias de hasta 296 y 156, y corregirlo
-o demostrar que no se puede. El cuarto, explicar y cerrar los restos que quedan en los flujos de
-prueba con tramas variadas, de hasta 24 y 17. El quinto, localizar por qué el multiflujo con
-corrección de errores en banda difiere de libopus hasta 207. Y el sexto, conseguir que cada detalle
-que hoy se comporta como libopus pero que ninguna prueba vigila tenga una prueba que lo distinga, o
-dejar escrito por qué no es posible.
-
-Cada hito tiene escrito qué debe quedar demostrado para darlo por alcanzado, y se trabajará con las
-mismas reglas que esta versión: criterios antes de programar, una prueba que falle antes de cada
-corrección y verificación en Windows y en Linux. El detalle está en documentacion/hoja-de-ruta.md.
+La versión 0.3.0 completa los seis hitos previstos en documentacion/hoja-de-ruta.md: camino interno
+y salida real en coma flotante con referencias de opus_decode_float, recorte suave de libopus en la
+salida de 16 bits (testvector08_p9 pasa de 6 279 a 5), demostración medida del origen de las
+ocultaciones mal condicionadas fuera de 48 kHz, reducción de varios_f0_p9 de 24 a 1 en todas las
+frecuencias, corrección del multiflujo con FEC hasta coincidencia exacta (0 de diferencia frente a
+207) y cobertura de pruebas sobre los detalles antes sin vigilar.
 
 Uso rápido
 
 En el Cargo.toml de tu proyecto, la dependencia apunta a este repositorio, fijada a una versión:
 
     [dependencies]
-    copus_decoder = { git = "https://github.com/celtidcs/copus_decoder", tag = "v0.2.1" }
+    copus_decoder = { git = "https://github.com/celtidcs/copus_decoder", tag = "v0.3.0" }
 
 Y para decodificar un paquete:
 

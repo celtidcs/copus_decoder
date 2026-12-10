@@ -5,7 +5,7 @@
 use crate::celt::CeltOutput;
 use crate::entropy::EcDec;
 use crate::packet::{self, BITS_PER_BYTE, LAST_HYBRID_CONFIG, LAST_SILK_ONLY_CONFIG, OPUS_RATE_HZ};
-use crate::pcm::{SUPPORTED_RATES_HZ, saturate_to_i16};
+use crate::pcm::{SUPPORTED_RATES_HZ, float_to_i16, i16_to_float, soft_clip};
 use crate::silk::SilkPayload;
 use crate::{Error, celt, silk};
 
@@ -61,7 +61,13 @@ pub(crate) struct Decoder {
     /// Duración de cada trama del último paquete, en muestras por canal (`st->frame_size`): una
     /// llamada a la ocultación no pasa de ella.
     frame_size: usize,
-    last_output: Vec<i16>,
+    last_output: Vec<f32>,
+    /// Búfer `i16` reutilizable para la salida de SILK antes de pasarla a coma flotante.
+    silk_scratch: Vec<i16>,
+    /// Búfer `f32` reutilizable para [`Self::decode`] y [`Self::decode_fec`] (`i16`).
+    pcm_scratch: Vec<f32>,
+    /// Memoria por canal del recorte suave (`st->softclip_mem` de `opus_decoder.c`).
+    softclip_mem: [f32; 2],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +102,9 @@ impl Decoder {
             last_packet_duration: 0,
             frame_size: fs_hz as usize / TWO_AND_HALF_MS_PER_SECOND,
             last_output: Vec::new(),
+            silk_scratch: Vec::new(),
+            pcm_scratch: Vec::new(),
+            softclip_mem: [0.0; 2],
         })
     }
 
@@ -109,14 +118,6 @@ impl Decoder {
     /// la ocultación de una pérdida dura lo mismo y no lo cambia.
     pub(crate) fn last_packet_duration(&self) -> usize {
         self.last_packet_duration
-    }
-
-    pub(crate) fn fs_hz(&self) -> u32 {
-        self.fs_hz
-    }
-
-    pub(crate) fn channels(&self) -> u8 {
-        self.channels
     }
 
     pub(crate) fn max_frame_size_per_channel(&self) -> usize {
@@ -137,11 +138,11 @@ impl Decoder {
     /// Oculta una pérdida sin estado de SILK ni de CELT que imitar repitiendo la última salida,
     /// atenuada según las pérdidas seguidas `loss_count`. Sin salida previa suficiente, escribe
     /// silencio.
-    fn conceal_with_fade(&self, frame_size: usize, loss_count: u32, out: &mut [i16]) {
+    fn conceal_with_fade(&self, frame_size: usize, loss_count: u32, out: &mut [f32]) {
         let channels = self.channels as usize;
         let needed = frame_size * channels;
         if self.last_output.len() < needed {
-            out[..needed].fill(0);
+            out[..needed].fill(0.0);
             return;
         }
 
@@ -150,16 +151,75 @@ impl Decoder {
             .iter_mut()
             .zip(self.last_output[..needed].iter())
         {
-            *dst = saturate_to_i16(f32::from(*src) * fade);
+            *dst = *src * fade;
         }
     }
 
     /// Guarda una copia de la última salida, de `samples_per_channel` muestras por canal, para la
     /// ocultación por atenuación.
-    fn store_last_output(&mut self, out: &[i16], samples_per_channel: usize) {
+    fn store_last_output(&mut self, out: &[f32], samples_per_channel: usize) {
         let written = samples_per_channel * self.channels as usize;
         self.last_output.clear();
         self.last_output.extend_from_slice(&out[..written]);
+    }
+
+    /// Decodifica una carga SILK en `silk_scratch` y escribe su salida convertida a `f32`
+    /// normalizado en `out_frame`.
+    fn decode_silk_to_float(
+        &mut self,
+        ec: &mut EcDec<'_>,
+        request: silk::SilkFrameRequest,
+        payload: SilkPayload,
+        out_frame: &mut [f32],
+    ) -> Result<usize, Error> {
+        let expected_samples = request.frame_samples_48k * self.fs_hz as usize / OPUS_RATE_HZ;
+        let channels = self.channels as usize;
+        let needed = expected_samples * channels;
+        if self.silk_scratch.len() < needed {
+            self.silk_scratch.resize(needed, 0);
+        }
+        let mut scratch = std::mem::take(&mut self.silk_scratch);
+        let result = self
+            .silk
+            .decode_payload(ec, request, payload, &mut scratch[..needed]);
+        self.silk_scratch = scratch;
+        let samples_per_channel = result?;
+        let written = samples_per_channel * channels;
+        for (dst, &src) in out_frame[..written]
+            .iter_mut()
+            .zip(&self.silk_scratch[..written])
+        {
+            *dst = i16_to_float(src);
+        }
+        Ok(samples_per_channel)
+    }
+
+    /// Oculta `samples_per_channel` muestras por canal en SILK y escribe la salida convertida a
+    /// `f32` normalizado en `out_frame`.
+    fn conceal_silk_to_float(
+        &mut self,
+        samples_per_channel: usize,
+        out_frame: &mut [f32],
+    ) -> Result<usize, Error> {
+        let channels = self.channels as usize;
+        let needed = samples_per_channel * channels;
+        if self.silk_scratch.len() < needed {
+            self.silk_scratch.resize(needed, 0);
+        }
+        let mut scratch = std::mem::take(&mut self.silk_scratch);
+        let result = self
+            .silk
+            .decode_lost(samples_per_channel, &mut scratch[..needed]);
+        self.silk_scratch = scratch;
+        let written_samples = result?;
+        let written = written_samples * channels;
+        for (dst, &src) in out_frame[..written]
+            .iter_mut()
+            .zip(&self.silk_scratch[..written])
+        {
+            *dst = i16_to_float(src);
+        }
+        Ok(written_samples)
     }
 
     /// Oculta un paquete perdido con la ocultación del modo del paquete anterior (CELT o SILK)
@@ -169,7 +229,7 @@ impl Decoder {
     /// # Errores
     ///
     /// `OutputTooSmall` si la ocultación no cabe en `out`.
-    fn decode_lost_packet(&mut self, out: &mut [i16]) -> Result<usize, Error> {
+    fn decode_lost_packet(&mut self, out: &mut [f32]) -> Result<usize, Error> {
         self.conceal_samples(self.last_packet_duration, out)
     }
 
@@ -182,7 +242,7 @@ impl Decoder {
     fn conceal_samples(
         &mut self,
         samples_per_channel: usize,
-        out: &mut [i16],
+        out: &mut [f32],
     ) -> Result<usize, Error> {
         if samples_per_channel == 0 {
             self.last_final_range = 0;
@@ -197,7 +257,7 @@ impl Decoder {
             });
         }
 
-        out[..needed].fill(0);
+        out[..needed].fill(0.0);
         // Como `opus_decode_frame` con `data == NULL`: se oculta con el modo de la última trama,
         // o con CELT si traía redundancia CELT, y ese pasa a ser el modo anterior.
         let mode = if self.prev_redundancy {
@@ -242,10 +302,10 @@ impl Decoder {
         &mut self,
         mode: OpusMode,
         samples_per_channel: usize,
-        out: &mut [i16],
+        out: &mut [f32],
     ) -> Result<(), Error> {
         if mode != OpusMode::CeltOnly {
-            self.silk.decode_lost(samples_per_channel, out)?;
+            self.conceal_silk_to_float(samples_per_channel, out)?;
         }
         if mode == OpusMode::SilkOnly {
             return Ok(());
@@ -275,6 +335,7 @@ impl Decoder {
         self.last_packet_duration = 0;
         self.frame_size = self.samples_2_5ms();
         self.last_output.clear();
+        self.softclip_mem = [0.0; 2];
     }
 
     /// Estado final del decodificador de rango del último paquete, para comprobar la
@@ -308,8 +369,39 @@ impl Decoder {
         self.last_celt_to_silk
     }
 
+    /// Decodifica con `decode_fn` en `pcm_scratch`, aplica el recorte suave (`opus_pcm_soft_clip`)
+    /// y convierte a `i16` una sola vez al final, como `opus_decode` de libopus.
+    fn decode_into_i16(
+        &mut self,
+        out: &mut [i16],
+        decode_fn: impl FnOnce(&mut Self, &mut [f32]) -> Result<usize, Error>,
+    ) -> Result<usize, Error> {
+        let max_samples = self.max_frame_size_per_channel() * self.channels as usize;
+        let scratch_len = out.len().min(max_samples);
+        if self.pcm_scratch.len() < scratch_len {
+            self.pcm_scratch.resize(scratch_len, 0.0);
+        }
+        let mut scratch = std::mem::take(&mut self.pcm_scratch);
+        let result = decode_fn(self, &mut scratch[..scratch_len]);
+        self.pcm_scratch = scratch;
+        let samples_per_channel = result?;
+        let channels = self.channels as usize;
+        let written = samples_per_channel * channels;
+        soft_clip(
+            &mut self.pcm_scratch[..written],
+            samples_per_channel,
+            channels,
+            &mut self.softclip_mem,
+        );
+        for (dst, &src) in out[..written].iter_mut().zip(&self.pcm_scratch[..written]) {
+            *dst = float_to_i16(src);
+        }
+        Ok(samples_per_channel)
+    }
+
     /// Decodifica un paquete Opus en PCM `i16` entrelazado y devuelve las muestras por canal;
-    /// con `packet` a `None`, oculta una pérdida.
+    /// con `packet` a `None`, oculta una pérdida. Trabaja internamente en coma flotante, aplica
+    /// el recorte suave y convierte a `i16` una sola vez al final, como `opus_decode` de libopus.
     ///
     /// # Errores
     ///
@@ -319,6 +411,41 @@ impl Decoder {
         &mut self,
         packet: Option<&[u8]>,
         out: &mut [i16],
+    ) -> Result<usize, Error> {
+        self.decode_into_i16(out, |dec, buf| dec.decode_float_inner(packet, buf))
+    }
+
+    /// Recupera con FEC en banda el paquete perdido anterior a `packet` en PCM `i16` entrelazado.
+    ///
+    /// # Errores
+    ///
+    /// Los de [`Self::decode_fec_float`].
+    pub(crate) fn decode_fec(&mut self, packet: &[u8], out: &mut [i16]) -> Result<usize, Error> {
+        self.decode_into_i16(out, |dec, buf| dec.decode_fec_float_inner(packet, buf))
+    }
+
+    /// Decodifica un paquete Opus en PCM `f32` entrelazado (normalizado a `[-1, 1]` sin saturar
+    /// ni recorte suave) y devuelve las muestras por canal; con `packet` a `None`, oculta una
+    /// pérdida. Reinicia `softclip_mem` igual que `opus_decode_native(..., soft_clip=0)`.
+    ///
+    /// # Errores
+    ///
+    /// `BadPacket` si el paquete no es válido, `OutputTooSmall` si no cabe en `out`, y los de
+    /// cada capa.
+    pub(crate) fn decode_float(
+        &mut self,
+        packet: Option<&[u8]>,
+        out: &mut [f32],
+    ) -> Result<usize, Error> {
+        let samples = self.decode_float_inner(packet, out)?;
+        self.softclip_mem = [0.0; 2];
+        Ok(samples)
+    }
+
+    fn decode_float_inner(
+        &mut self,
+        packet: Option<&[u8]>,
+        out: &mut [f32],
     ) -> Result<usize, Error> {
         let parsed = packet.map(packet::parse_packet).transpose()?;
         let samples_per_channel_needed = parsed.as_ref().map_or(self.last_packet_duration, |pp| {
@@ -398,7 +525,7 @@ impl Decoder {
         Ok(written_per_channel)
     }
 
-    /// Recupera con FEC en banda el paquete perdido anterior a `packet`, como
+    /// Recupera con FEC en banda el paquete perdido anterior a `packet` en PCM `f32`, como
     /// `opus_decode_native` de libopus con `decode_fec`: la pérdida dura lo que el último paquete
     /// decodificado. Si `packet` no puede traer FEC para ella (es solo CELT, lo era el modo
     /// anterior o la pérdida dura menos que una trama de `packet`), la oculta. Si no, oculta lo que
@@ -410,7 +537,17 @@ impl Decoder {
     ///
     /// `BadPacket` si `packet` no es válido, `OutputTooSmall` si la pérdida no cabe en `out`, y
     /// los de SILK.
-    pub(crate) fn decode_fec(&mut self, packet: &[u8], out: &mut [i16]) -> Result<usize, Error> {
+    pub(crate) fn decode_fec_float(
+        &mut self,
+        packet: &[u8],
+        out: &mut [f32],
+    ) -> Result<usize, Error> {
+        let samples = self.decode_fec_float_inner(packet, out)?;
+        self.softclip_mem = [0.0; 2];
+        Ok(samples)
+    }
+
+    fn decode_fec_float_inner(&mut self, packet: &[u8], out: &mut [f32]) -> Result<usize, Error> {
         let pp = packet::parse_packet(packet)?;
         let config = packet::toc_config(pp.toc);
         let mode = mode_for_config(config);
@@ -466,26 +603,38 @@ impl Decoder {
         Ok(frame_size)
     }
 
-    /// Recupera la capa SILK de una trama híbrida con sus tramas LBRR (sin redundancia). La capa
-    /// CELT no se reconstruye: queda la salida SILK sola, como en la ocultación híbrida actual.
+    /// Recupera la capa SILK de una trama híbrida con sus tramas LBRR (sin redundancia) y oculta
+    /// la capa CELT a partir de la banda 17 sumándola a la salida, como `opus_decode_frame` de
+    /// libopus (`celt_decode_with_ec(..., decode_fec ? NULL : data, ..., celt_accum)`).
     ///
     /// # Errores
     ///
-    /// Los de SILK.
+    /// Los de SILK y CELT.
     fn decode_hybrid_fec_frame(
         &mut self,
         frame: &[u8],
         ctx: &PacketContext,
         transition: &mut PacketTransition,
         payload: SilkPayload,
-        out_frame: &mut [i16],
+        out_frame: &mut [f32],
     ) -> Result<usize, Error> {
         self.reset_silk_after_celt(transition);
         let mut ec = EcDec::new(frame);
         let samples_per_channel =
-            self.silk
-                .decode_payload(&mut ec, ctx.silk_request(), payload, out_frame)?;
+            self.decode_silk_to_float(&mut ec, ctx.silk_request(), payload, out_frame)?;
         self.silk.finish(&ec)?;
+        let reset_main_celt = self.prev_mode.is_some()
+            && self.prev_mode != Some(OpusMode::Hybrid)
+            && !self.prev_redundancy;
+        if reset_main_celt {
+            self.celt.reset();
+        }
+        self.celt.set_start_band(HYBRID_CELT_START_BAND);
+        let celt_res = self
+            .celt
+            .decode_lost(samples_per_channel, out_frame, CeltOutput::AddToSilk);
+        self.celt.set_start_band(0);
+        celt_res?;
         self.last_final_range = self.silk.final_range();
         Ok(samples_per_channel)
     }
@@ -514,9 +663,9 @@ impl Decoder {
     /// # Errores
     ///
     /// Los de la ocultación de SILK y de CELT.
-    fn conceal_transition(&mut self, frame_samples: usize) -> Result<Vec<i16>, Error> {
+    fn conceal_transition(&mut self, frame_samples: usize) -> Result<Vec<f32>, Error> {
         let samples = self.samples_5ms().min(frame_samples);
-        let mut audio = vec![0i16; samples * self.channels as usize];
+        let mut audio = vec![0.0f32; samples * self.channels as usize];
         let mode = if self.prev_redundancy {
             Some(OpusMode::CeltOnly)
         } else {
@@ -529,9 +678,9 @@ impl Decoder {
     }
 
     /// Funde el principio de `out_frame`, de `frame_samples` muestras por canal, con la
-    /// ocultación `audio` de [`Self::conceal_transition`] ([`fade_mode_transition_i16`]).
-    fn fade_mode_transition(&self, audio: &[i16], frame_samples: usize, out_frame: &mut [i16]) {
-        fade_mode_transition_i16(
+    /// ocultación `audio` de [`Self::conceal_transition`] ([`fade_mode_transition_f32`]).
+    fn fade_mode_transition(&self, audio: &[f32], frame_samples: usize, out_frame: &mut [f32]) {
+        fade_mode_transition_f32(
             audio,
             out_frame,
             frame_samples,
@@ -549,7 +698,7 @@ impl Decoder {
         frame: &[u8],
         ctx: &PacketContext,
         transition: &mut PacketTransition,
-        out_frame: &mut [i16],
+        out_frame: &mut [f32],
     ) -> Result<FrameOutcome, Error> {
         let transition_audio = if std::mem::take(&mut transition.pending) {
             let audio = self.conceal_transition(self.frame_size)?;
@@ -589,13 +738,12 @@ impl Decoder {
         ctx: &PacketContext,
         transition: &mut PacketTransition,
         payload: SilkPayload,
-        out_frame: &mut [i16],
+        out_frame: &mut [f32],
     ) -> Result<FrameOutcome, Error> {
         self.reset_silk_after_celt(transition);
         let mut ec = EcDec::new(frame);
         let samples_per_channel =
-            self.silk
-                .decode_payload(&mut ec, ctx.silk_request(), payload, out_frame)?;
+            self.decode_silk_to_float(&mut ec, ctx.silk_request(), payload, out_frame)?;
         // La cola se lee antes de cerrar SILK: su estado final de rango incluye esa lectura. Con
         // FEC no se lee (`opus_decode_frame` solo la busca si no es `decode_fec`).
         let redundancy = match payload {
@@ -658,7 +806,7 @@ impl Decoder {
     fn fade_out_celt_after_hybrid(
         &mut self,
         ctx: &PacketContext,
-        out_frame: &mut [i16],
+        out_frame: &mut [f32],
     ) -> Result<(), Error> {
         self.celt.set_start_band(0);
         self.celt.set_end_band(packet::celt_end_band(ctx.config));
@@ -687,7 +835,7 @@ impl Decoder {
         ctx: &PacketContext,
         redundancy: &FrameRedundancy,
     ) -> Result<DecodedRedundancy, Error> {
-        let mut audio = vec![0i16; self.samples_5ms() * self.channels as usize];
+        let mut audio = vec![0.0f32; self.samples_5ms() * self.channels as usize];
         if !redundancy.celt_to_silk {
             self.celt.reset();
         }
@@ -715,7 +863,7 @@ impl Decoder {
         decoded: &DecodedRedundancy,
         redundancy: &FrameRedundancy,
         silk_samples: usize,
-        out_frame: &mut [i16],
+        out_frame: &mut [f32],
     ) {
         let channels = self.channels as usize;
         let overlap = self.samples_2_5ms();
@@ -725,7 +873,7 @@ impl Decoder {
             let redundancy_start = overlap * channels;
             let redundancy_end = redundancy_start + overlap * channels;
             let silk_tail = out_frame[silk_tail_start..silk_tail_end].to_vec();
-            smooth_fade_i16(
+            smooth_fade_f32(
                 &silk_tail,
                 &decoded.audio[redundancy_start..redundancy_end],
                 &mut out_frame[silk_tail_start..silk_tail_end],
@@ -736,7 +884,7 @@ impl Decoder {
             );
         } else {
             let frame_len = silk_samples * channels;
-            apply_transition_fade_i16(
+            apply_transition_fade_f32(
                 &decoded.audio,
                 &mut out_frame[..frame_len],
                 overlap.min(decoded.samples_per_channel / 2),
@@ -768,7 +916,7 @@ impl Decoder {
         &mut self,
         transition: &mut PacketTransition,
         has_redundancy: bool,
-    ) -> Result<Option<Vec<i16>>, Error> {
+    ) -> Result<Option<Vec<f32>>, Error> {
         if !std::mem::take(&mut transition.pending) || has_redundancy {
             return Ok(None);
         }
@@ -783,14 +931,14 @@ impl Decoder {
         frame: &[u8],
         ctx: &PacketContext,
         transition: &mut PacketTransition,
-        out_frame: &mut [i16],
+        out_frame: &mut [f32],
     ) -> Result<FrameOutcome, Error> {
         self.reset_silk_after_celt(transition);
         let channels = self.channels as usize;
         let mut ec = EcDec::new(frame);
         let silk_samples =
-            self.silk
-                .decode_frame_with_ec(&mut ec, ctx.silk_request(), out_frame)?;
+            self.decode_silk_to_float(&mut ec, ctx.silk_request(), SilkPayload::Main, out_frame)?;
+        self.silk.finish(&ec)?;
         let header = read_hybrid_redundancy(&mut ec, frame);
         let redundancy_data = &frame[frame.len() - header.bytes..];
         let transition_audio = self.take_transition_audio(transition, header.present)?;
@@ -806,7 +954,7 @@ impl Decoder {
             && !self.prev_redundancy;
         if header.present && header.celt_to_silk {
             self.celt.set_start_band(0);
-            celt_to_silk_audio = vec![0i16; self.samples_5ms() * channels];
+            celt_to_silk_audio = vec![0.0f32; self.samples_5ms() * channels];
             let redundancy_frame = self.celt.decode_frame(
                 redundancy_data,
                 REDUNDANT_FRAME_SAMPLES_48K,
@@ -852,7 +1000,7 @@ impl Decoder {
         if header.present && header.celt_to_silk {
             if apply_celt_to_silk_audio {
                 let frame_len = celt_frame.samples_per_channel * channels;
-                apply_transition_fade_i16(
+                apply_transition_fade_f32(
                     &celt_to_silk_audio,
                     &mut out_frame[..frame_len],
                     self.samples_2_5ms().min(celt_to_silk_samples / 2),
@@ -880,12 +1028,12 @@ impl Decoder {
         redundancy_data: &[u8],
         ctx: &PacketContext,
         frame_len: usize,
-        out_frame: &mut [i16],
+        out_frame: &mut [f32],
     ) -> Result<u32, Error> {
         let channels = self.channels as usize;
         let redundancy_samples = self.samples_5ms();
         let overlap = self.samples_2_5ms();
-        let mut redundancy_out = vec![0i16; redundancy_samples * channels];
+        let mut redundancy_out = vec![0.0f32; redundancy_samples * channels];
         self.celt.reset();
         self.celt.set_start_band(0);
         let redundancy_frame = self.celt.decode_frame(
@@ -907,7 +1055,7 @@ impl Decoder {
             && redundancy_frame.samples_per_channel == redundancy_samples
         {
             let celt_tail = out_frame[tail_start..tail_end].to_vec();
-            smooth_fade_i16(
+            smooth_fade_f32(
                 &celt_tail,
                 &redundancy_out[redundancy_start..redundancy_end],
                 &mut out_frame[tail_start..tail_end],
@@ -944,8 +1092,8 @@ impl PacketContext {
 
 /// Trama CELT redundante de 5 ms ya decodificada, pendiente de fundirse con la trama.
 struct DecodedRedundancy {
-    /// PCM entrelazado de la redundancia.
-    audio: Vec<i16>,
+    /// PCM entrelazado de la redundancia en coma flotante.
+    audio: Vec<f32>,
     /// Muestras por canal que dio la redundancia.
     samples_per_channel: usize,
     /// Estado final del decodificador de rango de la redundancia.
@@ -1094,10 +1242,10 @@ fn read_hybrid_redundancy(ec: &mut EcDec<'_>, frame: &[u8]) -> FrameRedundancy {
 
 /// Funde `in1` con `in2` en `out` a lo largo de `overlap` muestras por canal, con el cuadrado de
 /// la ventana de solapamiento de CELT (`smooth_fade`), muestreada a la frecuencia `fs_hz`.
-fn smooth_fade_i16(
-    in1: &[i16],
-    in2: &[i16],
-    out: &mut [i16],
+fn smooth_fade_f32(
+    in1: &[f32],
+    in2: &[f32],
+    out: &mut [f32],
     overlap: usize,
     channels: usize,
     window: &[f32],
@@ -1108,16 +1256,16 @@ fn smooth_fade_i16(
         for i in 0..overlap {
             let w = window[i * inc] * window[i * inc];
             let idx = i * channels + c;
-            out[idx] = saturate_to_i16(w * in2[idx] as f32 + (1.0 - w) * in1[idx] as f32);
+            out[idx] = w * in2[idx] + (1.0 - w) * in1[idx];
         }
     }
 }
 
 /// Transición de un cambio de modo: las `overlap` primeras muestras por canal de `pcm` pasan a
 /// ser las de `transition`, y las siguientes, hasta `overlap`, se funden de `transition` a `pcm`.
-fn apply_transition_fade_i16(
-    transition: &[i16],
-    pcm: &mut [i16],
+fn apply_transition_fade_f32(
+    transition: &[f32],
+    pcm: &mut [f32],
     overlap: usize,
     channels: usize,
     window: &[f32],
@@ -1143,7 +1291,7 @@ fn apply_transition_fade_i16(
     let fade_start = prefix_len;
     let fade_end = fade_start + fade_len;
     let incoming = pcm[fade_start..fade_end].to_vec();
-    smooth_fade_i16(
+    smooth_fade_f32(
         &transition[fade_start..fade_end],
         &incoming,
         &mut pcm[fade_start..fade_end],
@@ -1159,9 +1307,9 @@ fn apply_transition_fade_i16(
 /// canal, dura 5 ms (dos veces `overlap`, que son 2,5 ms) o más, sus `overlap` primeras muestras
 /// por canal pasan a ser las de `transition` y las `overlap` siguientes se funden; si dura menos
 /// (tramas CELT de 2,5 ms), se funden sus `overlap` primeras sin copiar nada.
-fn fade_mode_transition_i16(
-    transition: &[i16],
-    pcm: &mut [i16],
+fn fade_mode_transition_f32(
+    transition: &[f32],
+    pcm: &mut [f32],
     frame_samples: usize,
     overlap: usize,
     channels: usize,
@@ -1169,7 +1317,7 @@ fn fade_mode_transition_i16(
     fs_hz: u32,
 ) {
     if frame_samples >= 2 * overlap {
-        apply_transition_fade_i16(
+        apply_transition_fade_f32(
             transition,
             &mut pcm[..frame_samples * channels],
             overlap,
@@ -1181,7 +1329,7 @@ fn fade_mode_transition_i16(
     }
     let fade_len = overlap * channels;
     let incoming = pcm[..fade_len].to_vec();
-    smooth_fade_i16(
+    smooth_fade_f32(
         &transition[..fade_len],
         &incoming,
         &mut pcm[..fade_len],
@@ -1195,7 +1343,7 @@ fn fade_mode_transition_i16(
 #[cfg(test)]
 mod tests {
     use super::{
-        OpusMode, celt_to_silk_redundancy_is_mixed, concealment_chunk, fade_mode_transition_i16,
+        OpusMode, celt_to_silk_redundancy_is_mixed, concealment_chunk, fade_mode_transition_f32,
     };
 
     const FS_48K_HZ: u32 = 48_000;
@@ -1211,17 +1359,17 @@ mod tests {
     /// Ventana constante para las pruebas del fundido: su cuadrado, 0,25, es el peso de la trama
     /// nueva en cada muestra fundida.
     const FADE_TEST_WINDOW: [f32; MS_2_5] = [0.5; MS_2_5];
-    const FADE_TEST_TRANSITION: i16 = 1000;
-    const FADE_TEST_FRAME: i16 = 2000;
-    /// 0,25 · 2000 + 0,75 · 1000.
-    const FADE_TEST_MIXED: i16 = 1250;
+    const FADE_TEST_TRANSITION: f32 = 0.25;
+    const FADE_TEST_FRAME: f32 = 0.5;
+    /// 0,25 · 0,5 + 0,75 · 0,25.
+    const FADE_TEST_MIXED: f32 = 0.3125;
 
     #[test]
     fn transition_into_frames_of_5_ms_or_more_copies_then_fades() {
         for frame in [MS_5, MS_10] {
             let transition = vec![FADE_TEST_TRANSITION; MS_5 * 2];
             let mut pcm = vec![FADE_TEST_FRAME; frame * 2];
-            fade_mode_transition_i16(
+            fade_mode_transition_f32(
                 &transition,
                 &mut pcm,
                 frame,
@@ -1244,7 +1392,7 @@ mod tests {
     fn transition_into_frames_of_2_5_ms_fades_without_copying() {
         let transition = vec![FADE_TEST_TRANSITION; MS_2_5 * 2];
         let mut pcm = vec![FADE_TEST_FRAME; MS_2_5 * 2];
-        fade_mode_transition_i16(
+        fade_mode_transition_f32(
             &transition,
             &mut pcm,
             MS_2_5,

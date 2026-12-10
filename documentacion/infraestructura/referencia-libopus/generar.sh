@@ -17,6 +17,9 @@
 # Es idempotente: si la salida ya coincide con SHA256SUMS, no regenera nada. libopus se compila
 # en target/referencia-libopus, que git ignora, y se reutiliza en las ejecuciones siguientes.
 set -euo pipefail
+# Permisos seguros por defecto (0644 en archivos) incluso si el entorno trae umask 000,
+# evitando que programas externos como opus_demo -e creen archivos con permiso de escritura mundial.
+umask 022
 
 GUION_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 RAIZ=$(cd "$GUION_DIR/../../.." && pwd)
@@ -104,15 +107,16 @@ if [ ! -x "$VERSION/opus_demo" ] || [ ! -f "$VERSION/.libs/libopus.a" ] \
 fi
 OPUS_DEMO=$TRABAJO/$VERSION/opus_demo
 for programa in perdidas multiflujo lbrr casos_silk empalmar secuencia_plc estereo_fec \
-    primer_flujo decodificar; do
+    primer_flujo decodificar decodificar_float; do
     gcc -O2 -Wall -I "$VERSION/include" "$GUION_DIR/$programa.c" "$VERSION/.libs/libopus.a" -lm \
         -o "$programa"
 done
 
 # 4. Generación.
-mkdir -p "$DESTINO/flujos" "$DESTINO/salidas" "$DESTINO/multiflujo" "$DESTINO/frecuencias"
+mkdir -p "$DESTINO/flujos" "$DESTINO/salidas" "$DESTINO/salidas_float" "$DESTINO/multiflujo" "$DESTINO/frecuencias"
 FLUJOS=$DESTINO/flujos
 SALIDAS=$DESTINO/salidas
+SALIDAS_FLOAT=$DESTINO/salidas_float
 FRECUENCIAS_DIR=$DESTINO/frecuencias
 REGISTRO=$TRABAJO/decodificar.log
 : > "$REGISTRO"
@@ -123,6 +127,13 @@ REGISTRO=$TRABAJO/decodificar.log
 decodificar() {
     "$TRABAJO/decodificar" "${3:-48000}" "${4:-2}" "$1" "$2" 2>> "$REGISTRO" \
         || fallo "decodificar $1"
+}
+
+# <flujo.bit> <salida.f32> [frecuencia canales]: decodificar_float.c (opus_decode_float), por
+# defecto a 48000 2, para comparar OpusDecoder::decode_float muestra a muestra con libopus.
+decodificar_float() {
+    "$TRABAJO/decodificar_float" "${3:-48000}" "${4:-2}" "$1" "$2" 2>> "$REGISTRO" \
+        || fallo "decodificar_float $1"
 }
 
 # <flujo.bit> <frecuencia:canales>...: salidas en frecuencias/<flujo>_<frecuencia>_<canales>.dec
@@ -234,6 +245,14 @@ for flujo in "$FLUJOS"/estereo_fec*.bit; do
 done
 for flujo in "$FLUJOS"/varios_f0*.bit; do
     decodificar_en "$flujo" $FRECUENCIAS_TODAS
+done
+
+echo "== Salidas en coma flotante (opus_decode_float)"
+for k in 01 02 03 04 05 06 07 08 09 10 11 12; do
+    decodificar_float "$VECTORES/testvector$k.bit" "$SALIDAS_FLOAT/testvector$k.f32"
+done
+for flujo in testvector01_p9 testvector08_p9 testvector10_r3 empalmes varios_f0; do
+    decodificar_float "$FLUJOS/$flujo.bit" "$SALIDAS_FLOAT/$flujo.f32"
 done
 
 # 5. Comprobación final contra el manifiesto.

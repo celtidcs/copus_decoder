@@ -279,7 +279,7 @@ mod tests {
     /// dejan una muestra suelta al final del bucle por bloques de `down_FIR` y otras que no.
     const REFERENCIA: &str = include_str!("../../tests/datos/remuestreo_resto1.txt");
     const PAREJAS: usize = 3;
-    const LLAMADAS_POR_PAREJA: usize = 6;
+    const LLAMADAS_POR_PAREJA: usize = 7;
     /// Sitio de sobra para la salida de cualquier llamada de la referencia.
     const MAX_SALIDA: usize = 4096;
     /// Centinelas distintos con que se rellena la salida antes de cada llamada (los del arnés).

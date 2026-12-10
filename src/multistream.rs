@@ -20,6 +20,7 @@ const MAX_OUTPUT_CHANNELS: usize = 255;
 /// Decodificador Opus multiflujo.
 ///
 /// Tiene un `OpusDecoder` por flujo: estéreo para los flujos acoplados y mono para el resto.
+#[derive(Debug)]
 pub struct OpusMultistreamDecoder {
     /// Un decodificador por flujo: los acoplados, estéreo; el resto, mono.
     decoders: Vec<OpusDecoder>,
@@ -108,6 +109,15 @@ impl OpusMultistreamDecoder {
         })
     }
 
+    /// Máximo de muestras por canal de un paquete a la frecuencia de salida (120 ms).
+    ///
+    /// El búfer pasado a [`Self::decode`] o [`Self::decode_float`] debe tener al menos
+    /// `max_frame_size_per_channel() * nb_channels` muestras para admitir cualquier paquete
+    /// válido.
+    pub fn max_frame_size_per_channel(&self) -> usize {
+        self.decoders[0].max_frame_size_per_channel()
+    }
+
     /// Decodifica un paquete multiflujo en PCM `i16` entrelazado.
     ///
     /// `pcm` recibe las muestras de los `nb_channels` canales de salida, entrelazadas, en el
@@ -147,11 +157,9 @@ impl OpusMultistreamDecoder {
         self.decode_samples(packet, pcm, fec, OpusDecoder::decode)
     }
 
-    /// Decodifica un paquete multiflujo en PCM `f32` entrelazado; por lo demás, como
-    /// [`OpusMultistreamDecoder::decode`].
-    ///
-    /// En esta versión, la salida es la de [`OpusMultistreamDecoder::decode`] dividida entre
-    /// 32 768: tiene la resolución de 16 bits, no la de la salida en coma flotante de libopus.
+    /// Decodifica un paquete multiflujo en PCM `f32` entrelazado con resolución real de coma
+    /// flotante (sin recorte suave ni cuantización a 16 bits, como `opus_multistream_decode_float`
+    /// de libopus); por lo demás, como [`OpusMultistreamDecoder::decode`].
     ///
     /// # Errores
     ///
@@ -420,5 +428,28 @@ mod tests {
     fn split_empty_packet_for_plc() {
         let sub_packets = split_multistream_packet(&[], 3).unwrap();
         assert_eq!(sub_packets, vec![&[][..], &[][..], &[][..]]);
+    }
+
+    /// `max_frame_size_per_channel` coincide con [`OpusDecoder::max_frame_size_per_channel`] en
+    /// todas las frecuencias admitidas (120 ms a la frecuencia de salida).
+    #[test]
+    fn max_frame_size_matches_single_stream_decoder() {
+        let casos = [
+            (8_000u32, 960usize),
+            (12_000, 1_440),
+            (16_000, 1_920),
+            (24_000, 2_880),
+            (48_000, 5_760),
+        ];
+        for (fs, esperado) in casos {
+            let multi = OpusMultistreamDecoder::new(fs, 3, 2, 1, &[0, 1, 2]).unwrap();
+            let simple = OpusDecoder::new(fs, 2).unwrap();
+            assert_eq!(multi.max_frame_size_per_channel(), esperado, "fs={fs}");
+            assert_eq!(
+                multi.max_frame_size_per_channel(),
+                simple.max_frame_size_per_channel(),
+                "fs={fs}"
+            );
+        }
     }
 }

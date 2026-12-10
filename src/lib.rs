@@ -18,8 +18,6 @@ mod silk;
 #[cfg(test)]
 mod test_vectors;
 
-/// Escala de una muestra `i16` en coma flotante: `i16::MIN` pasa a -1,0.
-const I16_FULL_SCALE: f32 = 32_768.0;
 pub(crate) use decoder::Decoder;
 pub(crate) use error::Error;
 pub use multistream::OpusMultistreamDecoder;
@@ -39,10 +37,9 @@ enum Request<'a> {
 ///
 /// Convierte cada paquete en PCM entrelazado y guarda entre paquetes el estado de CELT y de
 /// SILK, que no se expone.
+#[derive(Debug)]
 pub struct OpusDecoder {
     decoder: Decoder,
-    /// Búfer `i16` de [`OpusDecoder::decode_float`], que se reutiliza entre llamadas.
-    float_scratch: Vec<i16>,
 }
 
 impl OpusDecoder {
@@ -70,10 +67,7 @@ impl OpusDecoder {
             u8::try_from(channels).map_err(|_| OpusError::InvalidArgument("channels"))?;
         let decoder = Decoder::new(sample_rate, channels).map_err(OpusError::from)?;
 
-        Ok(Self {
-            decoder,
-            float_scratch: Vec::new(),
-        })
+        Ok(Self { decoder })
     }
 
     /// Máximo de muestras por canal de un paquete a la frecuencia de salida (120 ms).
@@ -106,6 +100,15 @@ impl OpusDecoder {
             Request::Packet(packet) => self.decoder.decode(Some(packet), pcm),
             Request::Loss => self.decoder.decode(None, pcm),
             Request::Fec(packet) => self.decoder.decode_fec(packet, pcm),
+        }
+    }
+
+    /// Atiende `request` con el decodificador interno, escribiendo PCM `f32` en `pcm`.
+    fn run_float(&mut self, request: Request<'_>, pcm: &mut [f32]) -> Result<usize, Error> {
+        match request {
+            Request::Packet(packet) => self.decoder.decode_float(Some(packet), pcm),
+            Request::Loss => self.decoder.decode_float(None, pcm),
+            Request::Fec(packet) => self.decoder.decode_fec_float(packet, pcm),
         }
     }
 
@@ -146,11 +149,9 @@ impl OpusDecoder {
             .map_err(OpusError::from)
     }
 
-    /// Decodifica un paquete en PCM `f32` en `[-1, 1)`, entrelazado si hay dos canales; por lo
-    /// demás, como [`OpusDecoder::decode`].
-    ///
-    /// En esta versión, la salida es la de [`OpusDecoder::decode`] dividida entre 32 768: tiene la
-    /// resolución de 16 bits, no la de la salida en coma flotante de libopus.
+    /// Decodifica un paquete en PCM `f32` normalizado (con rango nominal `[-1, 1]`, sin recorte
+    /// suave ni cuantización a 16 bits, como `opus_decode_float` de libopus), entrelazado si hay
+    /// dos canales; por lo demás, como [`OpusDecoder::decode`].
     ///
     /// # Errores
     ///
@@ -174,38 +175,8 @@ impl OpusDecoder {
         pcm: &mut [f32],
         fec: bool,
     ) -> Result<usize, OpusError> {
-        let request = Self::request(packet, fec);
-        // Como `decode` y libopus, el paquete se valida antes de mirar la salida, también el de
-        // la FEC, aunque la salida dure lo que el último paquete.
-        let samples_per_channel_hint = match request {
-            Request::Loss => self.decoder.last_packet_duration(),
-            Request::Fec(packet) => {
-                packet::parse_packet(packet).map_err(OpusError::from)?;
-                self.decoder.last_packet_duration()
-            }
-            Request::Packet(packet) => packet::parse_packet(packet)
-                .map_err(OpusError::from)?
-                .samples_per_channel(self.decoder.fs_hz()),
-        };
-        let needed = samples_per_channel_hint * self.decoder.channels() as usize;
-        if pcm.len() < needed {
-            return Err(OpusError::BufferTooSmall);
-        }
-
-        if self.float_scratch.len() < needed {
-            self.float_scratch.resize(needed, 0);
-        }
-
-        let mut scratch = std::mem::take(&mut self.float_scratch);
-        let result = self.run(request, &mut scratch[..needed]);
-        self.float_scratch = scratch;
-        let samples_per_channel = result.map_err(OpusError::from)?;
-        let written = samples_per_channel * self.decoder.channels() as usize;
-        for (dst, src) in pcm.iter_mut().zip(self.float_scratch[..written].iter()) {
-            *dst = f32::from(*src) / I16_FULL_SCALE;
-        }
-
-        Ok(samples_per_channel)
+        self.run_float(Self::request(packet, fec), pcm)
+            .map_err(OpusError::from)
     }
 
     /// Vuelve al estado recién creado, por ejemplo tras un salto en el flujo.
@@ -272,9 +243,25 @@ pub fn packet_has_lbrr(packet: &[u8]) -> Result<bool, OpusError> {
     packet::has_lbrr(packet).map_err(OpusError::from)
 }
 
+/// Aplica el recorte suave de libopus (`opus_pcm_soft_clip`) a una trama PCM en coma flotante
+/// entrelazada de `frame_samples` muestras por canal y `channels` canales, conservando la memoria
+/// por canal entre tramas consecutivas en `declip_mem`.
+///
+/// [`OpusDecoder::decode`] lo aplica automáticamente antes de convertir a `i16`;
+/// [`OpusDecoder::decode_float`] no lo aplica, igual que `opus_decode_float`, para que el llamador
+/// decida si desea usarlo sobre su búfer en coma flotante.
+pub fn pcm_soft_clip(
+    pcm: &mut [f32],
+    frame_samples: usize,
+    channels: usize,
+    declip_mem: &mut [f32],
+) {
+    pcm::soft_clip(pcm, frame_samples, channels, declip_mem);
+}
+
 /// Errores de la API pública. Los mensajes de `Display` se conservan en inglés, como en la
 /// versión original, porque hay usuarios que pueden depender de ellos.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum OpusError {
     /// El paquete está mal formado o es incoherente.
     #[error("invalid packet")]

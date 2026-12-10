@@ -73,6 +73,9 @@ pub(super) struct SilkFrameParams {
     pub fs_khz: u32,
     /// Orden LPC del ancho de banda actual.
     pub lpc_order: usize,
+    /// Si `NLSFInterpCoef_Q2 < 4` (como `NLSF_interpolation_flag` en `silk_decode_core`), que
+    /// ordena reblanquear la historia LTP en la tercera subtrama aunque `A_Q12[0] == A_Q12[1]`.
+    pub nlsf_interpolation: bool,
 }
 
 /// Estado persistente de la síntesis SILK de un canal codificado.
@@ -283,8 +286,7 @@ impl<'a> Synthesis<'a> {
             filter,
             subfr_length: params.frame_length / params.nb_subfr,
             ltp_mem_length,
-            nlsf_interpolation: lpc_coeffs_q12[0][..params.lpc_order]
-                != lpc_coeffs_q12[1][..params.lpc_order],
+            nlsf_interpolation: params.nlsf_interpolation,
             s_lpc_q14,
             s_ltp: [0; MAX_FRAME_LENGTH],
             ltp_history_q15: [0; MAX_FRAME_LENGTH * 2],

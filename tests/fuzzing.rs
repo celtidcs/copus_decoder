@@ -13,7 +13,8 @@
 //! - **P3.** `BufferTooSmall` si y solo si la salida no cabe; tras un `Ok(n)`, nada se escribe más
 //!   allá de `n` muestras por canal, y tras un error, nada en absoluto.
 //! - **P4.** La misma secuencia da la misma salida, bit a bit, en dos decodificadores nuevos.
-//! - **P5.** `decode_float` da exactamente `decode` / 32768.
+//! - **P5.** `decode_float` da muestras finitas y `decode` es `decode_float` tras el recorte suave
+//!   (`pcm_soft_clip`) y la conversión a 16 bits (empates al par y saturación).
 //! - **P6.** Tras cualquier error, el decodificador sigue funcionando: el siguiente paquete, que
 //!   se fuerza válido, se decodifica.
 //!
@@ -788,6 +789,7 @@ fn secuencia(semilla: u64, indice: usize, corpus: Option<&Corpus>, informe: &mut
     let mut a = Decodificador::nuevo(topologia);
     let mut b = Decodificador::nuevo(topologia);
     let mut c = Decodificador::nuevo(topologia);
+    let mut softclip_mem = vec![0.0f32; canales];
     let mut tras_error = false;
 
     for paso in 0..pasos {
@@ -897,10 +899,21 @@ fn secuencia(semilla: u64, indice: usize, corpus: Option<&Corpus>, informe: &mut
             );
             return;
         }
+        let mut pcm_recortado = pcm_c[..escritas].to_vec();
+        if let Salida::Muestras(n) = sc {
+            copus_decoder::pcm_soft_clip(&mut pcm_recortado, n, canales, &mut softclip_mem);
+        }
         let distinta = pcm_a[..escritas]
             .iter()
             .zip(&pcm_c[..escritas])
-            .position(|(&i, &f)| (f32::from(i) / ESCALA_FLOAT).to_bits() != f.to_bits());
+            .zip(&pcm_recortado)
+            .position(|((&i, &f_raw), &f_clipped)| {
+                !f_raw.is_finite()
+                    || (f_clipped * ESCALA_FLOAT)
+                        .round_ties_even()
+                        .clamp(i16::MIN as f32, i16::MAX as f32) as i16
+                        != i
+            });
         if sc != sa || distinta.is_some() {
             informe.fallo(
                 format!("P5 {} → {}", sa.clase(), sc.clase()),

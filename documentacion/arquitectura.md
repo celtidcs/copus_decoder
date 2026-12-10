@@ -87,9 +87,8 @@ por defecto, porque dependen de datos externos; la guía de clonado explica cóm
 
 Decisiones
 
-La licencia es la GPL 3.0 o posterior, sobre la rama Apache 2.0 del original. Es la licencia
-habitual de los proyectos de Celtilander; la Apache 2.0 es compatible con la GPLv3, y la MIT solo
-obliga a conservar el aviso, que se conserva.
+La licencia es la GPL 3.0 o posterior, sobre la rama Apache 2.0 del original. La Apache 2.0 es
+compatible con la GPLv3, y la MIT solo obliga a conservar el aviso, que se conserva.
 
 El original, intacto, es el primer commit. Así cualquier cambio se puede comparar con la versión
 publicada en crates.io, cuyo paquete tiene el SHA-256

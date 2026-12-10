@@ -19,6 +19,9 @@ CARPETA_VECTORES="material_secundario/vectores"
 TAR_VECTORES="$CARPETA_VECTORES/opus_testvectors-rfc8251.tar.gz"
 DIR_VECTORES="$CARPETA_VECTORES/opus_newvectors"
 NUMERO_DE_VECTORES=12
+# Número máximo de intentos y pausa en segundos para descargas frente a cortes puntuales de red.
+REINTENTOS_DESCARGA=3
+ESPERA_REINTENTO_SEG=2
 
 paso() { printf '\n== %s\n' "$1"; }
 falla() { printf 'ERROR: %s\n' "$1" >&2; exit 1; }
@@ -43,8 +46,18 @@ mkdir -p "$CARPETA_VECTORES"
 
 paso "4. Vectores de RFC 8251"
 if [ ! -f "$TAR_VECTORES" ]; then
-  curl -fL --proto '=https' -o "$TAR_VECTORES.parcial" "$URL_VECTORES"
-  mv "$TAR_VECTORES.parcial" "$TAR_VECTORES"
+  descargado=0
+  for intento in $(seq 1 "$REINTENTOS_DESCARGA"); do
+    rm -f "$TAR_VECTORES.parcial"
+    if curl -fL --proto '=https' -o "$TAR_VECTORES.parcial" "$URL_VECTORES"; then
+      mv "$TAR_VECTORES.parcial" "$TAR_VECTORES"
+      descargado=1
+      break
+    fi
+    printf 'Aviso: fallo en la descarga (intento %s de %s)\n' "$intento" "$REINTENTOS_DESCARGA" >&2
+    [ "$intento" -lt "$REINTENTOS_DESCARGA" ] && sleep "$ESPERA_REINTENTO_SEG"
+  done
+  [ "$descargado" -eq 1 ] || falla "no se pudieron descargar los vectores tras $REINTENTOS_DESCARGA intentos"
 fi
 sha_real="$($SHA "$TAR_VECTORES" | awk '{print $1}')"
 [ "$sha_real" = "$SHA_VECTORES" ] \

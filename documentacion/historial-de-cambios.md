@@ -3,6 +3,68 @@ Historial de cambios
 Cambios de Copus_Decoder respecto a opus-decoder 0.1.1. El historial de git conserva cada paso por
 separado, empezando por el paquete original intacto.
 
+Versión 0.3.0, del 10 de diciembre de 2026
+
+La 0.3.0 completa los seis hitos de su hoja de ruta: lleva todo el camino interno del decodificador
+a coma flotante real, añade el recorte suave de libopus en la salida de 16 bits, demuestra el origen
+de las ocultaciones mal condicionadas fuera de 48 kHz, elimina a cero las diferencias del multiflujo
+con FEC y de las transiciones cortas de SILK tras pérdida, cubre con pruebas unitarias los detalles
+que antes quedaban sin vigilar y refuerza los rasgos estándar de la API pública para su integración
+en aplicaciones Rust.
+
+Cambios de la versión 0.3.0
+
+Salida en coma flotante real (primer hito). La síntesis de CELT, los fundidos entre modos, la
+redundancia y la suma de las capas de las tramas híbridas trabajan ahora en coma flotante normalizada
+sin saturar a 16 bits. OpusDecoder::decode_float y OpusMultistreamDecoder::decode_float devuelven
+esa señal directamente con resolución completa de 32 bits, y decode convierte a 16 bits una sola vez
+al final. Se añade decodificar_float.c al guion público de referencias para generar 17 salidas de
+referencia con opus_decode_float (407 archivos verificados en SHA256SUMS) y la prueba
+la_salida_en_coma_flotante_no_se_aleja_de_libopus: los vectores 01, 10 y 11 difieren de libopus en
+menos de 10⁻⁷ (0,002 unidades de 16 bits) y los solo SILK (02, 03, 04 y empalmes) coinciden bit a
+bit. El contrato P5 de tests/fuzzing.rs y de los objetivos de cargo-fuzz pasa a exigir que
+decode_float produzca muestras finitas y que decode coincida con decode_float tras el recorte suave
+y la conversión a 16 bits. La red de equivalencia se regenera para reflejar la resolución real en
+coma flotante y la reducción de error en los vectores híbridos y de transición (tv10 baja de suma
+849 a 96; tv12 de 616 a 256; audio128 de 29 a 9; varios de 13 783 a 3 335).
+
+Recorte suave de libopus (segundo hito). Se implementa pcm::soft_clip siguiendo
+opus_pcm_soft_clip_impl de libopus 1.6.1, con memoria por canal entre tramas consecutivas, aplicado
+en decode antes de pasar a 16 bits y expuesto además como función pública pcm_soft_clip para
+llamadores de decode_float. Comprobado bit a bit contra libopus sobre cuatro tramas estéreo que
+superan la escala completa (recorte_suave.c y tests/datos/recorte_suave.txt). En
+la_ocultacion_celt_es_la_de_libopus, testvector08_p9 baja de 6 279 (suma 527 963) a 5 (suma 4 217).
+
+Ocultaciones mal condicionadas fuera de 48 kHz (tercer hito). Medido con libopus 1.6.1 instrumentado
+sin aproximaciones en testvector01_r3 a 12 kHz en mono (42 ocultaciones) y testvector07_p9 a 16 kHz
+en estéreo (930 ocultaciones): celt_autocorr y celt_lpc coinciden bit a bit con libopus siempre que
+coincide la memoria (0 discrepancias), demostrando que el desplazamiento proviene de ~1 ULP
+(1,05 · 10⁻⁷) en la memoria de síntesis amplificado por la recursión de Levinson mal condicionada.
+
+Transiciones cortas de SILK tras pérdida y restos en varios (cuarto hito). SilkDecoder::decode_lost
+ajusta ahora el número de subtramas a 2 (10 ms) cuando la ocultación pedida dura 10 ms o menos,
+como opus_decode_frame (payloadSize_ms = IMAX(10, 1000 * audiosize / Fs)) y silk_Decode. En
+el_primer_flujo_de_varios_no_se_aleja_de_libopus, las diez configuraciones de varios_f0_p9 bajan de
+máximos de 22 a 24 (sumas hasta 10 136) a máximo 1 (sumas entre 9 y 153). En el multiflujo varios,
+el paso a coma flotante elimina las tres tramas híbridas de 17 y deja el caso en máximo 14 y suma
+2 007.
+
+Multiflujo con FEC en banda exacto (quinto hito). Se corrige la condición de reblanqueo en la
+tercera subtrama de SILK (src/silk/decode_core.rs) para comprobar NLSFInterpCoef_Q2 < 4 como
+silk/decode_core.c de libopus en lugar de comparar las dos mitades de A_Q12, y se añade la
+ocultación de la capa CELT en decode_hybrid_fec_frame como opus_decode_frame. En
+el_multiflujo_no_se_aleja_de_libopus, el caso fec baja de (159, suma 3 192 463) en buenas y (207,
+suma 649 342) en pérdidas a (0, 0) exacto.
+
+Cobertura de puntos ciegos, infraestructura y ergonomía de librería (sexto hito). Se añade el resto
+de dos muestras en down_FIR a resto1.c y tests/datos/remuestreo_resto1.txt, y nuevas pruebas
+unitarias para el orden alterno de acumuladores de xcorr_kernel_sse, la subida de la energía de
+fondo tras pérdidas y el indicador de solo medio en LBRR estéreo. Se añade umask 022 al inicio de
+generar.sh y reintentos en las descargas de preparar-entorno.sh y preparar-entorno.ps1. Los tipos
+públicos OpusDecoder y OpusMultistreamDecoder implementan Debug, OpusError implementa Clone, Copy,
+PartialEq y Eq, y OpusMultistreamDecoder incorpora max_frame_size_per_channel en paridad con
+OpusDecoder.
+
 Versión 0.2.1, del 30 de octubre de 2026
 
 Corrección de la versión 0.2.1

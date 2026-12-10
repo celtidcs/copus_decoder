@@ -8,7 +8,7 @@ use std::ops::Range;
 use crate::Error;
 use crate::entropy::{BITRES, EcDec};
 use crate::packet::{BITS_PER_BYTE, CELT_FRAME_SAMPLES_48K, OPUS_RATE_HZ, celt_end_band};
-use crate::pcm::saturate_to_i16;
+use crate::pcm::INV_I16_FULL_SCALE;
 use synthesis::{MdctBank, SynthesisShape};
 
 mod bands;
@@ -110,7 +110,7 @@ pub(crate) struct CeltFrameDecode {
 pub(crate) enum CeltOutput {
     /// Sustituye lo que hubiera en el búfer de salida.
     Replace,
-    /// Se suma, con saturación, a la salida de SILK que ya está en el búfer.
+    /// Se suma en coma flotante a la salida de SILK que ya está en el búfer.
     AddToSilk,
 }
 
@@ -285,14 +285,15 @@ impl CeltDecoder {
     }
 
     /// Escribe el canal `ch` ya sintetizado y con deénfasis, `ch_synth`, diezmado a la frecuencia
-    /// de salida, en el búfer entrelazado `out`, según `output`.
+    /// de salida y normalizado a `[-1, 1)` (sin saturar), en el búfer entrelazado `out`, según
+    /// `output`.
     ///
     /// # Errores
     ///
     /// Los de [`Self::output_frame_size`].
-    fn write_output_channel_i16(
+    fn write_output_channel_f32(
         &self,
-        out: &mut [i16],
+        out: &mut [f32],
         ch_synth: &[f32],
         ch: usize,
         output: CeltOutput,
@@ -300,13 +301,13 @@ impl CeltDecoder {
         let downsample = self.downsample_factor()?;
         let output_samples = self.output_frame_size(ch_synth.len())?;
         for i in 0..output_samples {
-            let sample = saturate_to_i16(ch_synth[i * downsample]);
+            let sample = ch_synth[i * downsample] * INV_I16_FULL_SCALE;
             let out_idx = i * self.channels as usize + ch;
-            out[out_idx] = if output == CeltOutput::AddToSilk {
-                out[out_idx].saturating_add(sample)
+            if output == CeltOutput::AddToSilk {
+                out[out_idx] += sample;
             } else {
-                sample
-            };
+                out[out_idx] = sample;
+            }
         }
         Ok(())
     }
@@ -325,7 +326,7 @@ impl CeltDecoder {
     pub fn decode_lost(
         &mut self,
         frame_size: usize,
-        out: &mut [i16],
+        out: &mut [f32],
         output: CeltOutput,
     ) -> Result<usize, Error> {
         let downsample = self.downsample_factor()?;
@@ -354,7 +355,7 @@ impl CeltDecoder {
         for ch in 0..channels {
             let mut ch_synth = self.channel_mem(ch)[out_start..out_start + frame_size_48k].to_vec();
             self.apply_deemph(ch, &mut ch_synth);
-            self.write_output_channel_i16(out, &ch_synth, ch, output)?;
+            self.write_output_channel_f32(out, &ch_synth, ch, output)?;
         }
 
         self.final_range = 0;
@@ -657,7 +658,7 @@ impl CeltDecoder {
         frame_size_48k: usize,
         config: u8,
         packet_channels: u8,
-        out: &mut [i16],
+        out: &mut [f32],
     ) -> Result<CeltFrameDecode, Error> {
         let mut ec = EcDec::new(frame);
         self.decode_frame_with_ec(
@@ -683,7 +684,7 @@ impl CeltDecoder {
         frame_size_48k: usize,
         config: u8,
         packet_channels: u8,
-        out: &mut [i16],
+        out: &mut [f32],
         output: CeltOutput,
     ) -> Result<CeltFrameDecode, Error> {
         let output_samples = self.output_frame_size(frame_size_48k)?;
@@ -740,7 +741,7 @@ impl CeltDecoder {
         for ch in 0..self.channels as usize {
             let mut ch_synth = self.channel_mem(ch)[out_start..out_start + frame_size_48k].to_vec();
             self.apply_deemph(ch, &mut ch_synth);
-            self.write_output_channel_i16(out, &ch_synth, ch, output)?;
+            self.write_output_channel_f32(out, &ch_synth, ch, output)?;
         }
 
         self.final_range = ec.final_range();
@@ -1471,12 +1472,12 @@ mod tests {
     const HIGH_ENERGY: f32 = 8.0;
 
     /// Ocultación a 16 kHz con la energía `high` en las bandas por encima de 8 kHz.
-    fn conceal_with_high_bands(high: f32) -> Vec<i16> {
+    fn conceal_with_high_bands(high: f32) -> Vec<f32> {
         let mut dec = CeltDecoder::new(FS_16K_HZ, 1);
         let mut energy = vec![LOW_ENERGY; NBANDS_48K_20MS];
         energy[FIRST_BAND_ABOVE_8K..].fill(high);
         dec.prev_energy[..NBANDS_48K_20MS].copy_from_slice(&energy);
-        let mut out = vec![0i16; FRAME_20MS_16K];
+        let mut out = vec![0.0f32; FRAME_20MS_16K];
         dec.decode_lost(FRAME_20MS_16K, &mut out, CeltOutput::Replace)
             .unwrap();
         out
@@ -1490,7 +1491,56 @@ mod tests {
         let low = conceal_with_high_bands(LOW_ENERGY);
         let high = conceal_with_high_bands(HIGH_ENERGY);
 
-        assert!(low.iter().any(|&s| s != 0));
+        assert!(low.iter().any(|&s| s != 0.0));
         assert_eq!(low, high);
+    }
+
+    /// Tras una pérdida, `update_energy_history` permite que `background_log_energy` suba según
+    /// `min(160, loss_duration + M) * 0,001`, no solo `M * 0,001`.
+    #[test]
+    fn background_energy_rises_with_loss_duration_up_to_cap() {
+        let mut dec = CeltDecoder::new(48_000, 1);
+        dec.prev_energy.fill(10.0);
+        dec.background_log_energy.fill(-10.0);
+        dec.loss_duration = 40;
+        let layout = super::FrameLayout {
+            start: 0,
+            end: NBANDS_48K_20MS,
+            lm: 3, // M = 8 bloques cortos
+            coded_channels: 1,
+            frame_size_48k: 960,
+            downsample: 1,
+            total_bits: 0,
+        };
+        let header = super::FrameHeader {
+            silence: false,
+            postfilter: super::PostfilterParams {
+                pitch: 0,
+                tapset: 0,
+                gain: 0.0,
+            },
+            is_transient: false,
+            intra_ener: false,
+        };
+        dec.update_energy_history(&layout, &header);
+        // (40 + 8) * 0.001 = 0.048
+        let esperado = -10.0 + 48.0 * super::BACKGROUND_INCREASE_PER_BLOCK;
+        assert!(
+            (dec.background_log_energy[0] - esperado).abs() < 1e-6,
+            "obtenido {}, esperado {esperado}",
+            dec.background_log_energy[0]
+        );
+
+        // Con más de 160 bloques perdidos se acota a 160 * 0.001 = 0.160.
+        dec.background_log_energy.fill(-10.0);
+        dec.loss_duration = 200;
+        dec.update_energy_history(&layout, &header);
+        let tope = -10.0
+            + (super::BACKGROUND_MAX_INCREASE_BLOCKS as f32) * super::BACKGROUND_INCREASE_PER_BLOCK;
+        assert!(
+            (dec.background_log_energy[0] - tope).abs() < 1e-6,
+            "obtenido {}, esperado {tope}",
+            dec.background_log_energy[0]
+        );
     }
 }

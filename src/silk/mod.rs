@@ -30,6 +30,8 @@ mod tables;
 
 const MAX_INTERNAL_FRAMES: usize = 3;
 const MAX_LPC_HALVES: usize = 2;
+/// Tramas de 10 ms por segundo (`payloadSize_ms = IMAX(10, 1000 * audiosize / Fs)`).
+const TEN_MS_PER_SECOND: usize = 100;
 /// Expansión de ancho de banda de los LPC de la primera trama buena tras una pérdida: 0,97 en
 /// Q16 (`BWE_AFTER_LOSS_Q16`, `silk/define.h`).
 const BWE_AFTER_LOSS_Q16: i32 = 63_570;
@@ -195,7 +197,7 @@ impl SilkChannel {
         let fs_khz = self.indices.fs_khz;
         let after_loss = self.core.plc.loss_cnt() > 0;
         let pred_coef_q12 = &mut self.pred_coef_q12[frame.index];
-        update_lpc_from_nlsf(
+        let nlsf_interpolation = update_lpc_from_nlsf(
             fs_khz,
             &side.nlsf,
             &mut self.prev_nlsf_q15,
@@ -230,6 +232,7 @@ impl SilkChannel {
             nb_subfr: self.indices.nb_subfr,
             fs_khz,
             lpc_order,
+            nlsf_interpolation,
         };
         let control = decode_core::decode_core(&params, pred_coef_q12, pcm, &mut self.core);
         let nb_subfr = params.nb_subfr;
@@ -369,6 +372,19 @@ impl SilkDecoder {
             });
         }
         out[..needed].fill(0);
+        // Como `opus_decode_frame` (`payloadSize_ms = IMAX(10, 1000 * audiosize / Fs)`) y
+        // `silk_Decode`: las ocultaciones de 10 ms o menos (incluidas las transiciones de 2,5 y
+        // 5 ms) usan 2 subtramas (10 ms), no las 4 de una trama previa de 20 ms.
+        let nb_subfr = if samples_per_channel * TEN_MS_PER_SECOND <= self.fs_hz as usize {
+            NB_SUBFR_10MS
+        } else {
+            MAX_NB_SUBFR
+        };
+        for channel in &mut self.channel_state {
+            if channel.indices.fs_khz != 0 {
+                channel.indices.nb_subfr = nb_subfr;
+            }
+        }
         let Some(frame_samples) = self.concealment_frame_samples() else {
             return Ok(samples_per_channel);
         };
@@ -548,24 +564,6 @@ impl SilkDecoder {
         packet_channels == 1
             && self.prev_packet_channels == 2
             && self.channel_state[0].indices.fs_khz * HZ_PER_KHZ == internal_fs_hz
-    }
-
-    /// Decodifica la parte SILK de una trama híbrida con el decodificador de rango compartido
-    /// `dec`, que la capa CELT sigue leyendo después. Devuelve las muestras por canal de salida.
-    ///
-    /// # Errores
-    ///
-    /// `BadPacket` si la trama no es SILK válida, `OutputTooSmall` si `out` no tiene sitio y los
-    /// de la creación del remuestreador.
-    pub(crate) fn decode_frame_with_ec(
-        &mut self,
-        dec: &mut EcDec<'_>,
-        request: SilkFrameRequest,
-        out: &mut [i16],
-    ) -> Result<usize, Error> {
-        let samples_per_channel = self.decode_payload(dec, request, SilkPayload::Main, out)?;
-        self.finish(dec)?;
-        Ok(samples_per_channel)
     }
 
     /// Cierra una trama: guarda el estado final del decodificador de rango. En las tramas solo
@@ -986,7 +984,7 @@ fn update_lpc_from_nlsf(
     prev_nlsf_q15: &mut [i16; tables::MAX_LPC_ORDER],
     pred_coef_q12: &mut [[i16; tables::MAX_LPC_ORDER]; MAX_LPC_HALVES],
     first_frame_after_reset: &mut bool,
-) {
+) -> bool {
     let codebook = tables::nlsf_codebook(fs_khz);
     let order = codebook.order;
     let mut curr_nlsf_q15 = [0i16; tables::MAX_LPC_ORDER];
@@ -1025,6 +1023,7 @@ fn update_lpc_from_nlsf(
 
     prev_nlsf_q15[..order].copy_from_slice(&curr_nlsf_q15[..order]);
     *first_frame_after_reset = false;
+    interp_coef_q2 < NLSF_INTERP_NONE_Q2
 }
 
 /// Lee de `dec` los indicadores LBRR de cada una de las `internal_frames` tramas internas de un
@@ -1269,6 +1268,60 @@ mod tests {
                 assert_eq!(lbrr_has_side(prev, side_lbrr), !prev || side_lbrr);
             }
         }
+    }
+
+    /// Comprueba que en una trama LBRR estéreo sin LBRR lateral, `decode_only_middle` se lee del
+    /// flujo (`stereo::decode_mid_only`), actualiza `prev_decode_only_middle` y controla el
+    /// reinicio de la historia del canal lateral.
+    #[test]
+    fn lbrr_mid_only_updates_state_and_side_reset() {
+        let mut dec_true = SilkDecoder::new(48_000, 2);
+        dec_true.prepare_channels(2, 16_000, 4).unwrap();
+        dec_true.prev_decode_only_middle = true;
+        dec_true.channel_state[1].first_frame_after_reset = false;
+        let mut header = ParsedHeader {
+            channels: [
+                ChannelHeader {
+                    vad_flags: [false; MAX_INTERNAL_FRAMES],
+                    lbrr_flags: [true, false, false],
+                },
+                ChannelHeader {
+                    vad_flags: [false; MAX_INTERNAL_FRAMES],
+                    lbrr_flags: [false; MAX_INTERNAL_FRAMES],
+                },
+            ],
+        };
+        let layout = FrameLayout {
+            packet_channels: 2,
+            frame_length: 320,
+        };
+        // Bytes altos hacen que `stereo::decode_mid_only` devuelva `true`.
+        let mut pcm = [[0i16; INTERNAL_PCM_LEN]; 2];
+        let mut ec_hi = EcDec::new(&[0xFF; 64]);
+        dec_true
+            .decode_lbrr_internal_frame(&mut ec_hi, &header, layout, 0, &mut pcm)
+            .unwrap();
+        assert!(dec_true.prev_decode_only_middle);
+        assert!(
+            !dec_true.channel_state[1].first_frame_after_reset,
+            "si sigue en solo medio, el lateral no se reinicia"
+        );
+
+        // Bytes bajos hacen que `stereo::decode_mid_only` devuelva `false`, reiniciando el lateral.
+        let mut dec_false = SilkDecoder::new(48_000, 2);
+        dec_false.prepare_channels(2, 16_000, 4).unwrap();
+        dec_false.prev_decode_only_middle = true;
+        dec_false.channel_state[1].first_frame_after_reset = false;
+        header.channels[1].lbrr_flags[0] = false;
+        let mut ec_lo = EcDec::new(&[0x00; 64]);
+        dec_false
+            .decode_lbrr_internal_frame(&mut ec_lo, &header, layout, 0, &mut pcm)
+            .unwrap();
+        assert!(!dec_false.prev_decode_only_middle);
+        assert!(
+            dec_false.channel_state[1].first_frame_after_reset,
+            "al salir de solo medio en LBRR, el lateral debe reiniciarse"
+        );
     }
 
     #[test]

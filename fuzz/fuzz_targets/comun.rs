@@ -73,23 +73,37 @@ impl<'a> Entrada<'a> {
 }
 
 /// Comprueba que `decode` y `decode_float` dan lo mismo: el mismo error, o las mismas muestras
-/// (`n` por canal de `canales`) con la salida en coma flotante igual a la entera / 32768.
+/// (`n` por canal de `canales`), con `decode_float` finito y `decode` igual a `decode_float`
+/// tras `pcm_soft_clip` y conversión a `i16` con empates al par y saturación.
 pub fn comprobar_iguales<E: std::fmt::Debug>(
     entero: Result<usize, E>,
     flotante: Result<usize, E>,
     pcm: &[i16],
     pcm_f: &[f32],
     canales: usize,
+    softclip_mem: &mut [f32],
 ) {
     match (entero, flotante) {
         (Ok(n), Ok(m)) => {
             assert_eq!(n, m, "decode y decode_float dan duraciones distintas");
             assert!(n * canales <= pcm.len(), "más muestras que la salida");
-            for (x, y) in pcm[..n * canales].iter().zip(&pcm_f[..n * canales]) {
+            let mut recortado = pcm_f[..n * canales].to_vec();
+            copus_decoder::pcm_soft_clip(&mut recortado, n, canales, softclip_mem);
+            for ((x, y_raw), y_clip) in pcm[..n * canales]
+                .iter()
+                .zip(&pcm_f[..n * canales])
+                .zip(&recortado)
+            {
+                assert!(
+                    y_raw.is_finite(),
+                    "decode_float produjo un valor no finito: {y_raw}"
+                );
+                let esperado = (*y_clip * 32_768.0)
+                    .round_ties_even()
+                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
                 assert_eq!(
-                    f32::from(*x) / 32_768.0,
-                    *y,
-                    "decode_float no es decode / 32768"
+                    *x, esperado,
+                    "decode no coincide con decode_float tras pcm_soft_clip pasado a i16"
                 );
             }
         }

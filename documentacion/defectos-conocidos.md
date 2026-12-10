@@ -5,21 +5,22 @@ abre un issue.
 
 Heredados del original
 
-FEC en banda incompleto en las tramas híbridas. OpusDecoder recupera las pérdidas con las tramas
-LBRR del paquete siguiente, pero en las tramas híbridas solo la capa SILK (la CELT se queda sin
-reconstruir, como en la ocultación híbrida). El multiflujo pasa fec a cada flujo, como libopus,
-salvo en un caso que se aparta a propósito: si el paquete siguiente dura más que la pérdida, cada
-flujo la oculta, donde libopus devolvería OPUS_BUFFER_TOO_SMALL. Comprobado con un flujo de libopus
-1.6.1 con FEC (voz, SILK de banda ancha estéreo, 20 ms) y una pérdida de cada 9 paquetes o ráfagas
-de 3: las tramas recuperadas y las ocultadas son idénticas a las de libopus. No están comprobadas,
-porque ese flujo no las tiene, las LBRR de tramas de 40 y 60 ms, las mono y las de solo medio.
+FEC en banda en las tramas híbridas. OpusDecoder recupera las pérdidas con las tramas LBRR del
+paquete siguiente y, en las tramas híbridas, oculta además la capa CELT a partir de la banda 17
+sumándola a la salida SILK, como opus_decode_frame de libopus. El multiflujo pasa fec a cada flujo,
+como libopus, salvo en un caso que se aparta a propósito: si el paquete siguiente dura más que la
+pérdida, cada flujo la oculta, donde libopus devolvería OPUS_BUFFER_TOO_SMALL. Comprobado con los
+flujos de libopus 1.6.1 con FEC (fec_32000, estereo_fec y el multiflujo ms_fec): las tramas buenas,
+las recuperadas y las ocultadas son idénticas a las de libopus (diferencia 0). No están comprobadas,
+porque esos flujos no las tienen, las LBRR de tramas de 40 y 60 ms.
 
 Alcance del fuzzing. tests/fuzzing.rs somete el decodificador a secuencias de paquetes generados con
 la estructura de RFC 6716 y a mutaciones de paquetes reales, y comprueba en cada llamada que no
 entra en pánico, que acepta un paquete si y solo si cumple las reglas R1–R7 (según un oráculo
 independiente del analizador del crate, calibrado con todos los paquetes de los vectores y de las
 referencias de libopus), que devuelve la duración correcta, que no escribe fuera de la salida, que
-es determinista y que decode_float es decode / 32768. Con cobertura guiada (fuzz/, cargo-fuzz), una
+es determinista y que decode es decode_float tras el recorte suave (pcm_soft_clip) pasado a 16 bits.
+Con cobertura guiada (fuzz/, cargo-fuzz), una
 hora por objetivo en Linux (218 050 entradas de un solo flujo y 163 863 de multiflujo, de hasta 64
 llamadas cada una) no dio ningún fallo; y sobre los 14 764 paquetes distintos de su corpus, con un
 decodificador nuevo por paquete, libopus 1.6.1 y este decodificador aceptan los mismos (13 639, con
@@ -38,24 +39,18 @@ diferencias de hasta 906 en los mismos flujos.
 
 Con los vectores 01, 07, 08, 09, 10 y 11 de RFC 8251 con pérdidas, frente a libopus 1.6.1 a 48 kHz
 en estéreo, las tramas ocultadas difieren hoy en 2 como mucho, y las buenas, en lo mismo que sin
-pérdidas (1, o 4 en el 08), salvo la trama buena 432 del 08 con pérdidas, que es cosa del recorte
-suave (entrada «Sin recorte suave en la salida i16»). Lo comprueba la_ocultacion_celt_es_la_de_libopus, en tests/referencia_libopus.rs.
-Antes de esta ocultación la diferencia llegaba a 29 173, y antes de calcular como libopus la
-rotación de dispersión y la ganancia de los ángulos estéreo extremos, a 74 en el 07 y a 173 en el
-11, con una pérdida de cada 9 paquetes: la ocultación amplifica cualquier diferencia de la trama
-buena de la que parte.
+pérdidas (1, o 4 en el 08 y 5 en el 08 con pérdidas, tras incorporar el recorte suave de libopus en
+la salida de 16 bits). Lo comprueba la_ocultacion_celt_es_la_de_libopus, en
+tests/referencia_libopus.rs. Antes del recorte suave, la trama buena 432 del 08 con pérdidas difería
+en 6 279; antes de la ocultación periódica la diferencia llegaba a 29 173.
 
-Sin vigilar quedan el orden de los acumuladores de xcorr_kernel_sse, que con estas diferencias
-puede cambiarse sin que ninguna prueba se ponga roja, y la subida de la energía de fondo tras una
-pérdida.
-
-Restos en el segundo flujo de varios (medido; causa sin investigar). En el multiflujo varios de
+Restos en el segundo flujo de varios (medido). En el multiflujo varios de
 tests/referencia_libopus.rs (tramas de 2,5 a 60 ms y tasas de 12 a 192 kb/s alternadas, codificado
-con libopus 1.6.1), el primer flujo, estéreo, difiere de libopus en 1 como mucho. En el segundo,
-mono, las transiciones de modo sin redundancia, ya fundidas como libopus, quedan en 14 como mucho, y
-tres tramas híbridas sin cambio de modo difieren en más de 1, hasta 17, sin investigar (sospecha sin
-confirmar: la ocultación y el fundido se calculan aquí en i16 y libopus los calcula en coma
-flotante).
+con libopus 1.6.1), el primer flujo, estéreo, difiere de libopus en 1 como mucho sin pérdidas y con
+una pérdida de cada 9 (tras corregir la duración mínima de 10 ms de la ocultación SILK en
+transiciones cortas). En el segundo flujo, mono, al pasar el camino interno a coma flotante
+desaparecieron las tres tramas híbridas que llegaban a 17; quedan cuatro paquetes en transiciones
+CELT de banda estrecha a SILK (máximo 14, suma 2 007 frente a los 13 783 anteriores).
 
 CELT fuera de 48 kHz con pérdidas (medido; sin investigar). Frente a libopus 1.6.1, los vectores con
 paquetes solo CELT (01, 07, 10 y 11) a 48 kHz en mono y a 24, 16, 12 y 8 kHz, en mono y en estéreo,
@@ -84,30 +79,17 @@ millonésima en la autocorrelación basta para mover la salida en cientos. No es
 propio de la ocultación: depende de que la salida de CELT sin pérdidas sea idéntica a la de libopus.
 Siguiente paso: el de esa diferencia de 1 (más abajo).
 
-Un resto de dos muestras en el remuestreador de SILK, sin vigilar. En las bajadas de frecuencia
-(down_FIR), el bucle por bloques termina cuando queda una sola muestra de entrada o ninguna, como
-libopus (inLen > 1). Una prueba de src/silk/resampler.rs compara con libopus 1.6.1 llamadas que
-dejan una muestra suelta, y falla si el bucle sigue con ella; pero ninguna deja exactamente dos, así
-que terminar también con dos no pone roja ninguna prueba. Ninguna trama del decodificador deja
-restos (sus longitudes son milisegundos enteros).
-
-Paso de estéreo a mono: dos detalles sin vigilar. El primer flujo de varios (tramas solo SILK) y el
-vector 10 de RFC 8251 (10 pasos en tramas híbridas) difieren de libopus 1.6.1 en 1 como mucho sin
-pérdidas a todas las frecuencias de salida, en mono y en estéreo, y un flujo de voz con FEC y 89
-pasos de estéreo a mono (estereo_fec) es idéntico, sin pérdidas y con ellas;
-tests/referencia_libopus.rs lo comprueba. Pero hay dos cosas que ninguna prueba distingue. Que solo
-la primera trama interna pase por el remuestreador del derecho: hacerlo en todas da la misma salida
-en todos los casos probados, porque tras 20 ms con la misma entrada el estado de ese remuestreador
-coincide con el del izquierdo. Y, en las tramas LBRR estéreo que traen solo el canal medio, el
-indicador de «solo medio»: esas tramas aparecen en las referencias y en el fuzzing, pero tratarlas
-como si no lo trajeran no cambia la salida de ningún flujo probado (causa sin confirmar).
-
-Paquetes solo CELT tras una pérdida en el primer flujo de varios (medido). Con una pérdida de cada 9
-paquetes, el primer flujo de varios difiere de libopus 1.6.1 hasta 24 en i16 en las tramas buenas,
-en paquetes solo CELT que siguen a la pérdida de otro solo CELT; las ocultadas, en 1 como mucho; con
-ráfagas de 3, en 2 como mucho. el_primer_flujo_de_varios_no_se_aleja_de_libopus
-(tests/referencia_libopus.rs) lo vigila a las 10 configuraciones de salida con topes iguales a lo
-medido.
+Paso de estéreo a mono: un detalle equivalente sin distinguir por salida externa. El primer flujo de
+varios (tramas solo SILK) y el vector 10 de RFC 8251 (10 pasos en tramas híbridas) difieren de
+libopus 1.6.1 en 1 como mucho sin pérdidas a todas las frecuencias de salida, en mono y en estéreo,
+y un flujo de voz con FEC y 89 pasos de estéreo a mono (estereo_fec) es idéntico, sin pérdidas y con
+ellas; tests/referencia_libopus.rs lo comprueba. Que solo la primera trama interna pase por el
+remuestreador del derecho y no las siguientes no cambia la salida en los casos probados porque tras
+20 ms con la misma entrada la respuesta al impulso del remuestreador converge a la del izquierdo
+(mutante equivalente en tramas de 40 y 60 ms). El resto de detalles que antes estaban sin vigilar
+(resto de dos muestras en down_FIR, indicador «solo medio» en LBRR estéreo, orden de acumuladores de
+xcorr_kernel_sse y subida de la energía de fondo tras pérdida) cuentan ya con pruebas unitarias que
+se ponen rojas si cambian.
 
 La ocultación periódica de CELT amplifica diferencias de un ULP (causa medida; investigación
 detenida).
@@ -137,11 +119,18 @@ kHz con pérdidas». No es un error de los dos cambios: cualquier diferencia de 
 la memoria puede dar cientos en estas pérdidas, y la salida anterior coincidía en ellas con libopus
 por casualidad o porque su memoria era idéntica a la de libopus, sin comprobar cuál de las dos.
 
-Siguiente paso. Volcar con libopus 1.6.1 instrumentado, sin aproximaciones, la memoria, la
-autocorrelación y los coeficientes de la ocultación que sigue alejada, la del 01 a 12 kHz en mono, y
-compararlos con los de este decodificador: dirá cuál de las dos memorias es la de libopus y si la
-diferencia está en la autocorrelación (el orden de suma de celt_autocorr, sospecha sin comprobar).
-Es el tercer hito de la hoja de ruta de la 0.3.0.
+Resultado comprobado con libopus 1.6.1 instrumentado sin aproximaciones (hito 3 de la 0.3.0). Al
+volcar etapa a etapa la memoria, la autocorrelación y los coeficientes LPC de todas las ocultaciones
+periódicas del 01 a 12 kHz en mono (42 ocultaciones) y del 07 a 16 kHz en estéreo (930 ocultaciones),
+la autocorrelación (celt_autocorr) y la recursión de Levinson (celt_lpc) coinciden bit a bit con
+libopus en el 100 % de los casos en que la memoria de partida coincide (0 discrepancias de 42 y 0 de
+930), descartando la sospecha sobre el orden de suma de celt_autocorr. En el peor caso del 01 a 12
+kHz (ocultación 4), la memoria de partida difiere en 1,05 · 10⁻⁷ relativo (aproximadamente un ULP de
+f32 originado en el redondeo de síntesis de tramas buenas frente a la generación de código del
+compilador C), y la recursión de Levinson mal condicionada lo amplifica cerca de quinientas mil
+veces hasta un 4,87 % en los coeficientes LPC. Por tanto, no es un defecto de la ocultación y no se
+puede reducir sin reproducir el orden exacto de redondeo dependiente del compilador y de la CPU en
+toda la síntesis.
 
 La salida de CELT no es idéntica a la de libopus (causas medidas; tres corregidas).
 
@@ -188,22 +177,8 @@ Corregido: el espectro normalizado del 01 y del 11 es ahora idéntico al de libo
 tramas; frente a libopus, el 01 pasa de 5 925 muestras distintas a 9 y el 11 de 4 a 2.
 
 Sin confirmar. En una trama de 2,5 ms del 01 (la 3663) las energías difieren hasta 0,6 con el
-espectro y la salida idénticos: sin efecto, sin investigar. La diferencia de 1 que queda en las
-tramas buenas se da en la síntesis (MDCT inversa y postfiltro), sin investigar.
-
-Siguiente paso. Comprobar con libopus instrumentado de dónde viene la subida del 01 a 12 kHz en mono
-(entrada anterior). tests/diferencia_libopus.rs y tests/referencia_libopus.rs impiden que las
-diferencias aumenten.
-
-Sin recorte suave en la salida i16 (medido). opus_decode de libopus en coma flotante aplica a la
-salida un recorte suave (opus_pcm_soft_clip) antes de pasar a 16 bits, con memoria de una trama a la
-siguiente; este decodificador satura sin más. Solo cambia algo cuando la señal pasa de la escala
-completa: en las referencias, la trama buena 432 del vector 08 con una pérdida de cada 9 paquetes,
-tras una ocultación, difiere hasta 6 279 en i16. la_ocultacion_celt_es_la_de_libopus lo vigila con
-ese tope. Siguiente paso: el recorte suave de libopus, con sus propios criterios.
-
-decode_float no es una salida en coma flotante. Es la salida i16 dividida entre 32 768: la síntesis
-de CELT satura a 16 bits y los fundidos y la suma de las capas de las tramas híbridas se hacen en
-i16, mientras que libopus en coma flotante lo hace todo en float y convierte al final. No tiene la
-resolución de la de libopus ni sirve para compararse con ella por debajo de una unidad de i16.
-Llevar el camino interno a coma flotante es un cambio de arquitectura que no se ha empezado.
+espectro y la salida idénticos: sin efecto, sin investigar. La diferencia residual en la salida de
+las tramas buenas es de 0,002 unidades de 16 bits en coma flotante en el 01, 10 y 11 (un ULP de
+síntesis en la MDCT inversa y el postfiltro). tests/diferencia_libopus.rs y
+tests/referencia_libopus.rs impiden que las diferencias aumenten, tanto en 16 bits como en coma
+flotante.

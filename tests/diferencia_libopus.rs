@@ -27,14 +27,14 @@ const TOPES: [(&str, i32, u64); 12] = [
     ("testvector02", 0, 0),
     ("testvector03", 0, 0),
     ("testvector04", 0, 0),
-    ("testvector05", 1, 493),
-    ("testvector06", 1, 519),
+    ("testvector05", 1, 464),
+    ("testvector06", 1, 496),
     ("testvector07", 1, 191),
-    ("testvector08", 4, 5014),
-    ("testvector09", 1, 317),
-    ("testvector10", 1, 849),
+    ("testvector08", 4, 4993),
+    ("testvector09", 1, 296),
+    ("testvector10", 1, 96),
     ("testvector11", 1, 553),
-    ("testvector12", 1, 616),
+    ("testvector12", 1, 256),
 ];
 
 /// Diferencia máxima y suma de diferencias absolutas entre dos señales, en sus muestras comunes.
