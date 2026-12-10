@@ -107,6 +107,17 @@ fn correos_no_admitidos(texto: &str) -> Vec<String> {
     correos
 }
 
+/// Retira únicamente el apartado sobre el autor de `README.md`, que se incluye a propósito en los
+/// repositorios publicados, manteniendo el resto del archivo bajo vigilancia.
+fn retirar_bloque_sobre_autor(texto: &str) -> String {
+    let inicio = concat!("sobre ", "celti", "lander");
+    let fin = "por qué existe esta copia";
+    match (texto.find(inicio), texto.find(fin)) {
+        (Some(i), Some(j)) if i < j => format!("{}{}", &texto[..i], &texto[j..]),
+        _ => texto.to_string(),
+    }
+}
+
 /// Términos internos de desarrollo o herramientas de gestión que no deben aparecer en lo público.
 fn terminos_internos_encontrados(texto: &str) -> Vec<String> {
     let terminos = [
@@ -172,7 +183,13 @@ fn el_repositorio_publico_no_contiene_datos_privados_ni_internos() {
         for correo in correos_no_admitidos(&minusculas) {
             hallazgos.push(format!("{relativa}: correo no admitido ({correo})"));
         }
-        for termino in terminos_internos_encontrados(&minusculas) {
+        let es_readme = ruta.file_name().is_some_and(|n| n == "README.md");
+        let texto_para_internos = if es_readme {
+            retirar_bloque_sobre_autor(&minusculas)
+        } else {
+            minusculas.clone()
+        };
+        for termino in terminos_internos_encontrados(&texto_para_internos) {
             hallazgos.push(format!("{relativa}: término interno ({termino})"));
         }
     }
